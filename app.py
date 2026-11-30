@@ -22,6 +22,8 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 from gachthefast_logic import (
+    discount_warnings as gachthefast_discount_warnings,
+    latest_gtf_fee_by_card as latest_gachthefast_fee_by_card,
     handle_callback as handle_gachthefast_callback,
     parse_callback_payload as parse_gachthefast_callback,
     record_processing_error as record_gachthefast_processing_error,
@@ -2839,8 +2841,23 @@ def admin_settings():
     webhook_url = public_base_url() + "/sepay-webhook"
     gachthefast_callback_url = public_base_url() + "/charge/callback"
     api_base = public_base_url() + "/api/v1"
+    cfg = get_config()
+    try:
+        recent_topups = col_card_topups.find(
+            {"gachthefast_amount": {"$gt": 0}, "face_value": {"$gt": 0}},
+            {"telco": 1, "face_value": 1, "gachthefast_amount": 1},
+        ).sort([("updated_at", -1), ("created_at", -1)]).limit(500)
+        gtf_fees = latest_gachthefast_fee_by_card(
+            recent_topups,
+            {info["telco_param"]: key for key, info in GACHTHEFAST_CARD_CATALOG.items()},
+        )
+    except Exception as exc:
+        print(f"[gachthefast] không đọc được mức phí gần nhất: {exc}")
+        gtf_fees = {}
+    gtf_warnings = gachthefast_discount_warnings(cfg.get("gachthefast_discount", {}), gtf_fees)
     return render_template("admin_settings.html",
-                           cfg=get_config(), webhook_url=webhook_url, api_base=api_base,
+                           cfg=cfg, webhook_url=webhook_url, api_base=api_base,
+                           gtf_fees=gtf_fees, gtf_warnings=gtf_warnings,
                            gachthefast_callback_url=gachthefast_callback_url,
                            has_pyotp=_HAS_PYOTP, has_qrcode=_HAS_QRCODE,
                            gachthefast_review_test_enabled=_gachthefast_review_test_enabled())

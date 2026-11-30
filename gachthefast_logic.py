@@ -313,3 +313,40 @@ def record_processing_error(topups, request_id, error, now):
         {"request_id": request_id, "status": "processing"},
         {"$set": {"last_error": str(error)[:500], "last_error_at": now}},
     )
+
+
+def latest_gtf_fee_by_card(topups, telco_to_key):
+    """Latest observed GachTheFast fee per card key, from settled top-ups.
+
+    `topups` must be ordered newest first. fee_pct = (face_value - gtf_amount) / face_value.
+    Returns {card_key: {"fee_pct": float, "face_value": int, "gachthefast_amount": int}}.
+    """
+    fees = {}
+    for topup in topups:
+        key = telco_to_key.get(str(topup.get("telco", "")))
+        if not key or key in fees:
+            continue
+        face_value = parse_strict_int(topup.get("face_value"))
+        gtf_amount = parse_strict_int(topup.get("gachthefast_amount"))
+        if face_value is None or face_value <= 0 or gtf_amount is None or gtf_amount <= 0:
+            continue
+        fees[key] = {
+            "fee_pct": round((face_value - gtf_amount) * 100 / face_value, 2),
+            "face_value": face_value,
+            "gachthefast_amount": gtf_amount,
+        }
+    return fees
+
+
+def discount_warnings(configured_discounts, fees):
+    """Card keys whose configured customer discount is below the latest GTF fee."""
+    warnings = {}
+    for key, fee in fees.items():
+        try:
+            configured = float((configured_discounts or {}).get(key, 0) or 0)
+        except (TypeError, ValueError):
+            configured = 0.0
+        if configured < fee["fee_pct"]:
+            loss = fee["face_value"] * (100 - configured) / 100 - fee["gachthefast_amount"]
+            warnings[key] = {**fee, "configured_pct": configured, "loss_per_card": round(loss)}
+    return warnings
