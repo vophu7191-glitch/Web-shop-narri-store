@@ -140,7 +140,7 @@
         <label class="mt-2">Chiết khấu cuối cùng khách chịu theo từng loại thẻ (%)</label>
         {% if gtf_warnings %}
         <div class="alert alert-danger small">
-            <b>⚠️ Chiết khấu đang cài THẤP HƠN mức GTF thu gần nhất — shop sẽ lỗ, đơn thẻ sẽ vào review:</b>
+            <b>⚠️ Chiết khấu đang cài THẤP HƠN mức GTF thu{% if gtf_fee_source == 'api' %} (bảng phí GTF hiện tại){% else %} gần nhất{% endif %} — shop sẽ lỗ, đơn thẻ sẽ vào review:</b>
             <ul class="mb-0">
             {% for key, w in gtf_warnings.items() %}
                 <li>{{ key|capitalize }}: đang cài {{ '%g' % w.configured_pct }}%, GTF thu {{ '%g' % w.fee_pct }}%
@@ -162,12 +162,13 @@
                 </div>
                 {% if telco_key in gtf_fees %}
                 <small class="gtf-fee-note {% if telco_key in gtf_warnings %}text-danger font-weight-bold{% else %}text-muted{% endif %}">
-                    GTF thu gần nhất: {{ '%g' % gtf_fees[telco_key].fee_pct }}%</small>
+                    {% set f = gtf_fees[telco_key] %}
+                    {% if gtf_fee_source == 'api' %}GTF thu: {% if f.min_fee_pct is defined and f.min_fee_pct != f.fee_pct %}{{ '%g' % f.min_fee_pct }}–{% endif %}{{ '%g' % f.fee_pct }}%{% if f.penalty_pct is not none and f.penalty_pct is defined %}, phạt sai MG {{ '%g' % f.penalty_pct }}%{% endif %}{% else %}GTF thu gần nhất: {{ '%g' % f.fee_pct }}%{% endif %}</small>
                 {% endif %}
             </div>
             {% endfor %}
         </div>
-        <p class="text-muted small">Đây là mức chiết khấu TỔNG khách phải chịu, tính trên mệnh giá thẻ. VD Viettel 10.000đ: GTF chiết khấu 19,5% và trả 8.050đ; đặt mức khách chịu 23% thì khách được cộng 7.700đ, shop hưởng chênh lệch 350đ. Hệ thống không trừ % lần hai trên tiền GTF trả về. Nếu GTF trả thấp hơn số khách được nhận (% cài thấp hơn mức GTF thu), khách CHƯA được cộng tiền: đơn chuyển sang review để admin xử lý tay, shop không bị lỗ tự động. Mức "GTF thu gần nhất" lấy từ thẻ thành công gần nhất của từng loại.</p>
+        <p class="text-muted small">Đây là mức chiết khấu TỔNG khách phải chịu, tính trên mệnh giá thẻ. VD Viettel 10.000đ: GTF chiết khấu 19,5% và trả 8.050đ; đặt mức khách chịu 23% thì khách được cộng 7.700đ, shop hưởng chênh lệch 350đ. Hệ thống không trừ % lần hai trên tiền GTF trả về. Nếu GTF trả thấp hơn số khách được nhận (% cài thấp hơn mức GTF thu), khách CHƯA được cộng tiền: đơn chuyển sang review để admin xử lý tay, shop không bị lỗ tự động. {% if gtf_fee_source == 'api' %}Mức "GTF thu" lấy trực tiếp từ bảng phí GTF (API getfee, cập nhật mỗi 5 phút); cảnh báo so với mệnh giá có phí cao nhất. Thẻ sai mệnh giá còn bị GTF phạt thêm nên thường sẽ vào review.{% else %}Không lấy được bảng phí từ GTF — đang dùng mức thu từ thẻ thành công gần nhất của từng loại.{% endif %}</p>
         <script>
         document.querySelectorAll('.gtf-discount-input[data-gtf-fee]').forEach(function (input) {
             function check() {

@@ -24,6 +24,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from gachthefast_logic import (
     discount_warnings as gachthefast_discount_warnings,
     latest_gtf_fee_by_card as latest_gachthefast_fee_by_card,
+    parse_getfee_response as parse_gachthefast_getfee,
     handle_callback as handle_gachthefast_callback,
     parse_callback_payload as parse_gachthefast_callback,
     record_processing_error as record_gachthefast_processing_error,
@@ -1066,6 +1067,46 @@ def gachthefast_sign(cfg, code, serial):
     secret = cfg.get("gachthefast_secret_key", "")
     raw = secret + str(code) + str(serial)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+_GTF_FEE_CACHE = {"at": 0.0, "partner_id": None, "fees": None}
+_GTF_FEE_CACHE_SECONDS = 300
+
+
+def _gachthefast_fetch_fees(cfg):
+    """Bảng phí thật từ GET {domain}/chargingws/v2/getfee?partner_id=... (cache 5 phút).
+    Trả về {card_key: {...}} hoặc None nếu không gọi được (không log partner_key)."""
+    import time as _time, urllib.request, urllib.parse
+    partner_id = str(cfg.get("gachthefast_partner_id", "") or "").strip()
+    if not partner_id:
+        return None
+    now = _time.time()
+    if (_GTF_FEE_CACHE["fees"] is not None and _GTF_FEE_CACHE["partner_id"] == partner_id
+            and now - _GTF_FEE_CACHE["at"] < _GTF_FEE_CACHE_SECONDS):
+        return _GTF_FEE_CACHE["fees"]
+    domain = (cfg.get("gachthefast_domain", "") or "gachthefast.com").strip()
+    domain = domain.replace("http://", "https://")
+    if not domain.startswith("http"):
+        domain = "https://" + domain
+    url = f"{domain}/chargingws/v2/getfee?" + urllib.parse.urlencode({"partner_id": partner_id})
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            "Accept": "application/json",
+        })
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        print(f"[gachthefast] getfee lỗi: {exc}")
+        return None
+    fees = parse_gachthefast_getfee(
+        data, {info["telco_param"]: key for key, info in GACHTHEFAST_CARD_CATALOG.items()}
+    )
+    if not fees:
+        print("[gachthefast] getfee không có dữ liệu phí hợp lệ")
+        return None
+    _GTF_FEE_CACHE.update(at=now, partner_id=partner_id, fees=fees)
+    return fees
 
 
 def _gachthefast_call(cfg, params):
@@ -2842,22 +2883,27 @@ def admin_settings():
     gachthefast_callback_url = public_base_url() + "/charge/callback"
     api_base = public_base_url() + "/api/v1"
     cfg = get_config()
-    try:
-        recent_topups = col_card_topups.find(
-            {"gachthefast_amount": {"$gt": 0}, "face_value": {"$gt": 0}},
-            {"telco": 1, "face_value": 1, "gachthefast_amount": 1},
-        ).sort([("updated_at", -1), ("created_at", -1)]).limit(500)
-        gtf_fees = latest_gachthefast_fee_by_card(
-            recent_topups,
-            {info["telco_param"]: key for key, info in GACHTHEFAST_CARD_CATALOG.items()},
-        )
-    except Exception as exc:
-        print(f"[gachthefast] không đọc được mức phí gần nhất: {exc}")
-        gtf_fees = {}
+    # Ưu tiên bảng phí thật từ API getfee; lỗi API thì dùng mức thu từ thẻ gần nhất.
+    gtf_fees = _gachthefast_fetch_fees(cfg)
+    gtf_fee_source = "api" if gtf_fees else "observed"
+    if not gtf_fees:
+        try:
+            recent_topups = col_card_topups.find(
+                {"gachthefast_amount": {"$gt": 0}, "face_value": {"$gt": 0}},
+                {"telco": 1, "face_value": 1, "gachthefast_amount": 1},
+            ).sort([("updated_at", -1), ("created_at", -1)]).limit(500)
+            gtf_fees = latest_gachthefast_fee_by_card(
+                recent_topups,
+                {info["telco_param"]: key for key, info in GACHTHEFAST_CARD_CATALOG.items()},
+            )
+        except Exception as exc:
+            print(f"[gachthefast] không đọc được mức phí gần nhất: {exc}")
+            gtf_fees = {}
     gtf_warnings = gachthefast_discount_warnings(cfg.get("gachthefast_discount", {}), gtf_fees)
     return render_template("admin_settings.html",
                            cfg=cfg, webhook_url=webhook_url, api_base=api_base,
                            gtf_fees=gtf_fees, gtf_warnings=gtf_warnings,
+                           gtf_fee_source=gtf_fee_source,
                            gachthefast_callback_url=gachthefast_callback_url,
                            has_pyotp=_HAS_PYOTP, has_qrcode=_HAS_QRCODE,
                            gachthefast_review_test_enabled=_gachthefast_review_test_enabled())

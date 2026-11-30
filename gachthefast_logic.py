@@ -350,3 +350,58 @@ def discount_warnings(configured_discounts, fees):
             loss = fee["face_value"] * (100 - configured) / 100 - fee["gachthefast_amount"]
             warnings[key] = {**fee, "configured_pct": configured, "loss_per_card": round(loss)}
     return warnings
+
+
+def _parse_pct(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return None
+    return pct if math.isfinite(pct) and 0 <= pct <= 100 else None
+
+
+def parse_getfee_response(data, telco_to_key):
+    """Parse GET {domain}/chargingws/v2/getfee (CARD PARTNER API).
+
+    Response: {"VIETTEL": [{"telco": "VIETTEL", "value": 10000, "fees": 30, "penalty": 20}, ...]}.
+    `fees` = % GTF keeps on a correct card; `penalty` = extra % on a wrong-denomination card.
+    Per card key returns the WORST (highest) fee across denominations, so a warning covers
+    every denomination, shaped like latest_gtf_fee_by_card plus API details.
+    """
+    if not isinstance(data, dict):
+        return {}
+    key_by_telco = {str(t).lower(): k for t, k in telco_to_key.items()}
+    fees = {}
+    for telco, rows in data.items():
+        key = key_by_telco.get(str(telco).lower())
+        if not key or not isinstance(rows, list):
+            continue
+        by_value = {}
+        penalties = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            value = parse_strict_int(row.get("value"))
+            fee = _parse_pct(row.get("fees"))
+            if value is None or value <= 0 or fee is None:
+                continue
+            by_value[value] = fee
+            penalty = _parse_pct(row.get("penalty"))
+            if penalty is not None:
+                penalties.append(penalty)
+        if not by_value:
+            continue
+        worst_value = max(by_value, key=lambda v: (by_value[v], v))
+        worst_fee = by_value[worst_value]
+        fees[key] = {
+            "fee_pct": worst_fee,
+            "min_fee_pct": min(by_value.values()),
+            "penalty_pct": max(penalties) if penalties else None,
+            "by_value": dict(sorted(by_value.items())),
+            "face_value": worst_value,
+            "gachthefast_amount": round(worst_value * (100 - worst_fee) / 100),
+            "source": "api",
+        }
+    return fees
