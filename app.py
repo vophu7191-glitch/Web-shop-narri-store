@@ -1245,14 +1245,15 @@ def bot_gachthefast_charge():
     request_id = str(payload.get("request_id", "")).strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", request_id):
         return _bot_gtf_json_error("invalid_request_id")
-    try:
-        amount = int(payload.get("amount"))
-    except (TypeError, ValueError, OverflowError):
+    raw_amount = payload.get("amount")
+    if isinstance(raw_amount, bool) or not re.fullmatch(r"[0-9]{1,8}", str(raw_amount or "")):
         return _bot_gtf_json_error("invalid_amount")
+    amount = int(raw_amount)
     code = str(payload.get("code", "")).strip()
     serial = str(payload.get("serial", "")).strip()
-    if not (1000 <= amount <= 10000000 and 6 <= len(code) <= 64
-            and 4 <= len(serial) <= 64 and code.isalnum() and serial.isalnum()):
+    if not (1000 <= amount <= 10000000
+            and re.fullmatch(r"[A-Za-z0-9]{6,64}", code)
+            and re.fullmatch(r"[A-Za-z0-9]{4,64}", serial)):
         return _bot_gtf_json_error("invalid_card_fields")
 
     fees = _gachthefast_fetch_fees(cfg)
