@@ -1170,6 +1170,139 @@ def _gachthefast_call(cfg, params):
         return None
 
 
+
+
+# ══════════════════════════════════════════════════════════════
+# PRIVATE GACHTHEFAST PROXY FOR CLOUD STORE DISCORD BOT
+# Uses Narri's existing GTF partner credentials; never exposes them.
+# ══════════════════════════════════════════════════════════════
+col_bot_card_topups = db["bot_card_topups"]
+col_bot_card_topups.create_index("request_id", unique=True)
+col_bot_card_topups.create_index([("created_at", -1)])
+
+
+def _bot_gtf_authorized():
+    import hmac
+    expected = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
+    supplied = request.headers.get("X-Narri-Relay-Token", "").strip()
+    return bool(expected and supplied and hmac.compare_digest(expected, supplied))
+
+
+def _bot_gtf_json_error(message, status=400):
+    return jsonify({"ok": False, "error": message}), status
+
+
+@app.route("/api/bot/gachthefast/fees", methods=["GET"])
+def bot_gachthefast_fees():
+    if not _bot_gtf_authorized():
+        return _bot_gtf_json_error("unauthorized", 401)
+    cfg = get_config()
+    if not cfg.get("gachthefast_enabled") or not cfg.get("gachthefast_partner_id"):
+        return _bot_gtf_json_error("provider_disabled", 503)
+    fees = _gachthefast_fetch_fees(cfg)
+    if not isinstance(fees, dict):
+        return _bot_gtf_json_error("fee_table_unavailable", 503)
+    result = {}
+    for key, info in GACHTHEFAST_CARD_CATALOG.items():
+        if not info.get("confirmed"):
+            continue
+        row = fees.get(key)
+        by_value = row.get("by_value") if isinstance(row, dict) else None
+        if not isinstance(by_value, dict) or not by_value:
+            continue
+        safe_values = {}
+        for face_value, fee_pct in by_value.items():
+            try:
+                amount = int(face_value)
+                pct = float(fee_pct)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if amount > 0 and 0 <= pct <= 100:
+                safe_values[str(amount)] = pct
+        if safe_values:
+            result[key] = {"label": info["label"], "telco": info["telco_param"],
+                           "by_value": safe_values}
+    if not result:
+        return _bot_gtf_json_error("fee_table_empty", 503)
+    return jsonify({"ok": True, "fees": result})
+
+
+@app.route("/api/bot/gachthefast/charge", methods=["POST"])
+def bot_gachthefast_charge():
+    if not _bot_gtf_authorized():
+        return _bot_gtf_json_error("unauthorized", 401)
+    cfg = get_config()
+    if not cfg.get("gachthefast_enabled") or not cfg.get("gachthefast_partner_id"):
+        return _bot_gtf_json_error("provider_disabled", 503)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _bot_gtf_json_error("invalid_payload")
+    card_key = str(payload.get("telco", "")).strip().lower()
+    card_info = GACHTHEFAST_CARD_CATALOG.get(card_key)
+    if not card_info or not card_info.get("confirmed"):
+        return _bot_gtf_json_error("unsupported_telco")
+    request_id = str(payload.get("request_id", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", request_id):
+        return _bot_gtf_json_error("invalid_request_id")
+    try:
+        amount = int(payload.get("amount"))
+    except (TypeError, ValueError, OverflowError):
+        return _bot_gtf_json_error("invalid_amount")
+    code = str(payload.get("code", "")).strip()
+    serial = str(payload.get("serial", "")).strip()
+    if not (1000 <= amount <= 10000000 and 6 <= len(code) <= 64
+            and 4 <= len(serial) <= 64 and code.isalnum() and serial.isalnum()):
+        return _bot_gtf_json_error("invalid_card_fields")
+
+    fees = _gachthefast_fetch_fees(cfg)
+    fee_row = fees.get(card_key) if isinstance(fees, dict) else None
+    by_value = fee_row.get("by_value") if isinstance(fee_row, dict) else None
+    if not isinstance(by_value, dict) or amount not in by_value:
+        return _bot_gtf_json_error("fee_not_available_for_denomination", 409)
+
+    # Claim request_id before calling GTF. A timeout/crash is never auto-resubmitted.
+    existing = col_bot_card_topups.find_one({"request_id": request_id})
+    if existing:
+        return jsonify({"ok": True, "status": existing.get("status", "unknown"),
+                        "request_id": request_id}), 200
+    record = {
+        "_id": uuid.uuid4().hex[:16], "request_id": request_id,
+        "telco": card_info["telco_param"], "card_key": card_key,
+        "declared_value": amount, "status": "submitting",
+        "created_at": datetime.now(timezone.utc),
+    }
+    try:
+        col_bot_card_topups.insert_one(record)
+    except Exception:
+        # A concurrent duplicate request is not submitted a second time.
+        existing = col_bot_card_topups.find_one({"request_id": request_id})
+        if existing:
+            return jsonify({"ok": True, "status": existing.get("status", "unknown"),
+                            "request_id": request_id}), 200
+        return _bot_gtf_json_error("request_claim_failed", 503)
+
+    params = {
+        "telco": card_info["telco_param"], "code": code, "serial": serial,
+        "amount": str(amount), "request_id": request_id,
+        "partner_id": cfg.get("gachthefast_partner_id", ""),
+        "sign": gachthefast_sign(cfg, code, serial), "command": "charging",
+    }
+    result = _gachthefast_call(cfg, params)
+    if not isinstance(result, dict):
+        col_bot_card_topups.update_one(
+            {"request_id": request_id, "status": "submitting"},
+            {"$set": {"status": "unknown", "updated_at": datetime.now(timezone.utc)}},
+        )
+        return jsonify({"ok": True, "status": "unknown", "request_id": request_id}), 202
+    col_bot_card_topups.update_one(
+        {"request_id": request_id, "status": "submitting"},
+        {"$set": {"status": "submitted", "provider_trans_id": result.get("trans_id"),
+                  "provider_response_code": result.get("code"),
+                  "updated_at": datetime.now(timezone.utc)}},
+    )
+    return jsonify({"ok": True, "status": "submitted", "request_id": request_id}), 202
+
+
 @app.route("/wallet/charge-card", methods=["POST"])
 @login_required
 @csrf_protect
@@ -1234,9 +1367,14 @@ def _relay_gachthefast_to_bot(data):
         return
     try:
         import urllib.request
+        relay_token = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
+        if not relay_token:
+            print("[gachthefast] bot relay token is not configured")
+            return
         req = urllib.request.Request(
             bot_url, data=json.dumps(data).encode("utf-8"),
-            headers={"Content-Type": "application/json"}, method="POST",
+            headers={"Content-Type": "application/json",
+                     "X-Narri-Relay-Token": relay_token}, method="POST",
         )
         urllib.request.urlopen(req, timeout=8)
     except Exception as e:
