@@ -1,11 +1,11 @@
-name: Python syntax
+name: Python checks
 on:
   pull_request:
   push:
     branches:
       - feature/cloud-store-gachthefast-proxy
 jobs:
-  compile:
+  checks:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -13,3 +13,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m py_compile app.py gachthefast_logic.py
+      - run: python -m unittest discover -s tests -v
