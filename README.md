@@ -23,6 +23,7 @@
    - `MONGO_URI` — dùng **chung 1 cluster MongoDB Atlas** bạn đã tạo cho bot Discord cũng được (nó tự tạo database mới tên `cloudshop`, không đụng tới dữ liệu bot), hoặc tạo cluster riêng.
    - `SECRET_KEY` — 1 chuỗi bất kỳ, dùng để mã hoá session đăng nhập (ví dụ gõ bừa 32 ký tự).
    - `PYTHONUNBUFFERED` = `1` (để log hiện real-time, tránh bị delay như bot Discord từng gặp).
+   - `PUBLIC_BASE_URL` — domain gốc HTTPS cố định để tạo callback GạchTheFast/SePay, ví dụ `https://cloud-shop.onrender.com`. Để trống nếu muốn tiếp tục tự lấy domain từ request hiện tại. Chỉ nhập domain gốc, không thêm đường dẫn `/charge/callback`.
 6. Deploy.
 
 ## Sau khi deploy lần đầu

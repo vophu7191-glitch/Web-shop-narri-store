@@ -12,6 +12,7 @@
 import os, re, csv, io, uuid, secrets, hashlib, json, base64, time, threading, queue
 from datetime import datetime, timezone, timedelta
 from functools import wraps
+from urllib.parse import urlsplit
 
 from flask import (
     Flask, render_template, request, redirect, url_for,
@@ -57,13 +58,42 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
 app.config["PREFERRED_URL_SCHEME"] = "https"
 
 FORCE_HTTPS_URLS = os.environ.get("FORCE_HTTPS_URLS", "1").strip() != "0"
+# Nếu đặt PUBLIC_BASE_URL, mọi URL công khai (callback GạchTheFast, SePay,
+# API link hiển thị trong admin) sẽ dùng domain cố định này thay vì domain của
+# request hiện tại. Chỉ nhận origin HTTPS, không nhận path/query/fragment.
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip()
+if PUBLIC_BASE_URL:
+    _public_url = urlsplit(PUBLIC_BASE_URL)
+    try:
+        _public_port = _public_url.port
+    except ValueError as exc:
+        raise RuntimeError("PUBLIC_BASE_URL có port không hợp lệ.") from exc
+    if (
+        _public_url.scheme.lower() != "https"
+        or not _public_url.hostname
+        or not _public_url.netloc
+        or _public_url.username is not None
+        or _public_url.password is not None
+        or _public_url.path not in ("", "/")
+        or _public_url.query
+        or _public_url.fragment
+        or any(ch.isspace() for ch in PUBLIC_BASE_URL)
+    ):
+        raise RuntimeError(
+            "PUBLIC_BASE_URL phải là domain gốc HTTPS, ví dụ https://cloud-shop.onrender.com"
+        )
+    PUBLIC_BASE_URL = f"https://{_public_url.netloc.rstrip('/')}"
 
 
 def public_base_url():
-    """request.host_url nhưng luôn trả về https (trừ khi chạy local/dev hoặc
-    tắt bằng env FORCE_HTTPS_URLS=0). Một số domain custom qua thêm proxy/CDN
-    không truyền đúng X-Forwarded-Proto nên ProxyFix không đủ tin cậy — hàm
-    này ép cứng https để các URL đưa cho SePay/gachthefast luôn đúng."""
+    """Domain gốc dùng để tạo callback/webhook.
+
+    PUBLIC_BASE_URL (nếu cấu hình) luôn được ưu tiên để callback GạchTheFast và
+    webhook SePay không thay đổi theo domain mà khách/admin dùng để mở website.
+    Nếu để trống, giữ hành vi cũ: lấy request.host_url và ép HTTPS theo cấu hình.
+    """
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
     base = request.host_url.rstrip("/")
     if FORCE_HTTPS_URLS and base.startswith("http://") and not (
         request.host.startswith("127.0.0.1") or request.host.startswith("localhost")
