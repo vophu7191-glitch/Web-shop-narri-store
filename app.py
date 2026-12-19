@@ -1228,6 +1228,31 @@ def bot_gachthefast_fees():
     return jsonify({"ok": True, "fees": result})
 
 
+def _gachthefast_call_private(cfg, params):
+    """Submit a Discord card without ever logging the card fields or provider response body."""
+    import urllib.request, urllib.parse
+    domain = (cfg.get("gachthefast_domain", "") or "gachthefast.com").strip()
+    domain = domain.replace("http://", "https://")
+    if not domain.startswith("http"):
+        domain = "https://" + domain
+    url = f"{domain}/chargingws/v2"
+    data = urllib.parse.urlencode(params).encode("utf-8")
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "NarriStore-CloudProxy/1.0",
+        "Accept": "application/json",
+    }
+    try:
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        # Do not log exceptions or response bodies: provider errors can echo card data.
+        return None
+
+
 @app.route("/api/bot/gachthefast/charge", methods=["POST"])
 def bot_gachthefast_charge():
     if not _bot_gtf_authorized():
@@ -1295,7 +1320,7 @@ def bot_gachthefast_charge():
         "partner_id": cfg.get("gachthefast_partner_id", ""),
         "sign": gachthefast_sign(cfg, code, serial), "command": "charging",
     }
-    result = _gachthefast_call(cfg, params)
+    result = _gachthefast_call_private(cfg, params)
     if not isinstance(result, dict):
         col_bot_card_topups.update_one(
             {"request_id": request_id, "status": "submitting"},
