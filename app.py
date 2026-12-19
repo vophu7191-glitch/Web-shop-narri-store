@@ -1178,6 +1178,7 @@ def _gachthefast_call(cfg, params):
 # ══════════════════════════════════════════════════════════════
 col_bot_card_topups = db["bot_card_topups"]
 col_bot_card_topups.create_index("request_id", unique=True)
+col_bot_card_topups.create_index("card_fingerprint", unique=True, sparse=True)
 col_bot_card_topups.create_index([("created_at", -1)])
 
 
@@ -1265,8 +1266,12 @@ def bot_gachthefast_charge():
     if existing:
         return jsonify({"ok": True, "status": existing.get("status", "unknown"),
                         "request_id": request_id}), 200
+    fingerprint = hashlib.sha256(
+        (card_key + "|" + code + "|" + serial).encode("utf-8")
+    ).hexdigest()
     record = {
         "_id": uuid.uuid4().hex[:16], "request_id": request_id,
+        "card_fingerprint": fingerprint,
         "telco": card_info["telco_param"], "card_key": card_key,
         "declared_value": amount, "status": "submitting",
         "created_at": datetime.now(timezone.utc),
@@ -1274,11 +1279,13 @@ def bot_gachthefast_charge():
     try:
         col_bot_card_topups.insert_one(record)
     except Exception:
-        # A concurrent duplicate request is not submitted a second time.
         existing = col_bot_card_topups.find_one({"request_id": request_id})
         if existing:
             return jsonify({"ok": True, "status": existing.get("status", "unknown"),
                             "request_id": request_id}), 200
+        duplicate = col_bot_card_topups.find_one({"card_fingerprint": fingerprint})
+        if duplicate:
+            return _bot_gtf_json_error("duplicate_card", 409)
         return _bot_gtf_json_error("request_claim_failed", 503)
 
     params = {
