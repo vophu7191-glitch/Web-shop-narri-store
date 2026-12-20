@@ -1,6 +1,8 @@
 import unittest
 
-from gachthefast_logic import (\n    classify_charging_response, parse_getfee_response, verify_callback_sign,\n)
+from gachthefast_logic import (
+    classify_charging_response, parse_getfee_response, verify_callback_sign,
+)
 
 
 class GachTheFastProxyLogicTests(unittest.TestCase):
@@ -37,7 +39,8 @@ class GachTheFastProxyLogicTests(unittest.TestCase):
         self.assertEqual(classify_charging_response(None), ("unknown", None))
         self.assertEqual(classify_charging_response({"code": 0}), ("unknown", None))
         self.assertEqual(classify_charging_response({"status": "garbage"}), ("unknown", None))
-\n    def test_provider_callback_signature_must_match(self):
+
+    def test_provider_callback_signature_must_match(self):
         import hashlib
         key, code, serial = "secret", "CARD123456", "SERIAL123456"
         signature = hashlib.md5((key + code + serial).encode()).hexdigest()
