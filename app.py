@@ -1272,7 +1272,8 @@ def _mark_gachthefast_callback_review(data, reason):
         changed = col_bot_card_topups.update_one(
             {"_id": bot_topup.get("_id"), "status": {"$in": ["submitting", "submitted", "unknown"]}},
             {"$set": {"status": "review", "review_reason": reason,
-                      "callback_reviewed_at": datetime.now(timezone.utc)}},
+                      "callback_reviewed_at": datetime.now(timezone.utc),
+                      "review_relay_queued": False}},
         )
         if changed.modified_count == 1:
             try:
@@ -1288,11 +1289,16 @@ def _mark_gachthefast_callback_review(data, reason):
             # Keep the Discord customer's request in sync without forwarding
             # unverified settlement amounts or any card credentials.
             try:
-                _relay_gachthefast_to_bot({
+                queued = _relay_gachthefast_to_bot({
                     "request_id": request_id,
                     "status": "review",
                     "telco": bot_topup.get("telco", ""),
                 })
+                if queued:
+                    col_bot_card_topups.update_one(
+                        {"_id": bot_topup.get("_id"), "status": "review"},
+                        {"$set": {"review_relay_queued": True}},
+                    )
             except Exception as exc:
                 print(f"[gachthefast][bot-review] relay enqueue failed: {type(exc).__name__}")
 
@@ -3959,6 +3965,24 @@ def _stale_gachthefast_settlement_monitor():
                 pending_checked += 1
                 if _deliver_gachthefast_review_outbox(topup["_id"]):
                     delivered += 1
+
+            # Recover review notifications if MongoDB was unavailable between
+            # the review-state update and durable callback outbox creation.
+            unqueued_bot_reviews = col_bot_card_topups.find({
+                "status": "review",
+                "review_relay_queued": {"$ne": True},
+            }).limit(10)
+            for bot_review in unqueued_bot_reviews:
+                queued = _relay_gachthefast_to_bot({
+                    "request_id": bot_review["request_id"],
+                    "status": "review",
+                    "telco": bot_review.get("telco", ""),
+                })
+                if queued:
+                    col_bot_card_topups.update_one(
+                        {"_id": bot_review["_id"], "status": "review"},
+                        {"$set": {"review_relay_queued": True}},
+                    )
 
             # Independently retry durable Discord callback deliveries. This queue
             # prevents lost credits when GTF does not retry a callback after HTTP 503.
