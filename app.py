@@ -1411,21 +1411,23 @@ def _relay_gachthefast_to_bot(data):
     """Không phải đơn của web -> chuyển tiếp cho bot Discord (gachthefast chỉ cho 1 link callback cố định)."""
     bot_url = get_config().get("bot_callback_url", "").strip()
     if not bot_url:
-        return
+        return False
     try:
         import urllib.request
         relay_token = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
         if not relay_token:
             print("[gachthefast] bot relay token is not configured")
-            return
+            return False
         req = urllib.request.Request(
             bot_url, data=json.dumps(data).encode("utf-8"),
             headers={"Content-Type": "application/json",
                      "X-Narri-Relay-Token": relay_token}, method="POST",
         )
-        urllib.request.urlopen(req, timeout=8)
+        with urllib.request.urlopen(req, timeout=8) as response:
+            return 200 <= getattr(response, "status", 200) < 300
     except Exception as e:
         print(f"[gachthefast] relay to bot failed: {e}")
+        return False
 
 
 def _on_gachthefast_success(topup, status, credited_amount, target_discount_pct):
