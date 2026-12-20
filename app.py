@@ -1285,6 +1285,17 @@ def _mark_gachthefast_callback_review(data, reason):
             except Exception as exc:
                 print(f"[gachthefast][bot-review] notification failed: {exc}")
 
+            # Keep the Discord customer's request in sync without forwarding
+            # unverified settlement amounts or any card credentials.
+            try:
+                _relay_gachthefast_to_bot({
+                    "request_id": request_id,
+                    "status": "review",
+                    "telco": bot_topup.get("telco", ""),
+                })
+            except Exception as exc:
+                print(f"[gachthefast][bot-review] relay enqueue failed: {type(exc).__name__}")
+
 
 def _gachthefast_call_private(cfg, params):
     """Submit a Discord card without ever logging the card fields or provider response body."""
