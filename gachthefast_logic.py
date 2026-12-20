@@ -102,6 +102,35 @@ def normalize_callback_result(data):
     }
 
 
+def build_bot_callback_delivery(data):
+    """Build a minimal durable relay payload without card code or serial."""
+    if not isinstance(data, dict):
+        raise ValueError("invalid_callback_payload")
+    request_id = str(data.get("request_id", "")).strip()
+    status = str(data.get("status", "")).strip()
+    if not request_id or not status:
+        raise ValueError("missing_callback_identity")
+    payload = {
+        "request_id": request_id,
+        "status": status,
+        "telco": str(data.get("telco", "")).strip(),
+    }
+    for field in ("value", "amount"):
+        raw = data.get(field)
+        parsed = parse_strict_int(raw)
+        if raw is not None and parsed is None:
+            raise ValueError("invalid_callback_money_field")
+        if parsed is not None:
+            payload[field] = parsed
+    trans_id = data.get("trans_id")
+    if trans_id is not None:
+        payload["trans_id"] = str(trans_id)[:128]
+    event_id = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return event_id, payload
+
+
 def callback_matches_provider_check(callback, checked):
     """Require the provider's authenticated check result to match callback settlement fields."""
     if not isinstance(callback, dict) or not isinstance(checked, dict):
