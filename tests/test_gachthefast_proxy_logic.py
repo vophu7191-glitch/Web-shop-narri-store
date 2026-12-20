@@ -5,6 +5,31 @@ from gachthefast_logic import (
 )
 
 
+class BotCallbackDeliveryPayloadTests(unittest.TestCase):
+    def test_delivery_payload_is_minimal_and_deterministic(self):
+        from gachthefast_logic import build_bot_callback_delivery
+        raw = {
+            "request_id": "req-1", "status": 1, "telco": "VIETTEL",
+            "value": "10000", "amount": "8050", "trans_id": "tx-1",
+            "code": "SECRET-CARD-CODE", "serial": "SECRET-SERIAL",
+            "callback_sign": "signature",
+        }
+        event_id, payload = build_bot_callback_delivery(raw)
+        again_id, again_payload = build_bot_callback_delivery(raw)
+        self.assertEqual(event_id, again_id)
+        self.assertEqual(payload, again_payload)
+        self.assertEqual(payload["amount"], 8050)
+        self.assertNotIn("code", payload)
+        self.assertNotIn("serial", payload)
+        self.assertNotIn("callback_sign", payload)
+
+    def test_invalid_delivery_payload_is_rejected(self):
+        from gachthefast_logic import build_bot_callback_delivery
+        for payload in (None, {}, {"request_id": "r", "status": 1, "amount": "8050.5"}):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                build_bot_callback_delivery(payload)
+
+
 class GachTheFastProxyLogicTests(unittest.TestCase):
     def test_fee_parser_keeps_each_denomination(self):
         parsed = parse_getfee_response({
