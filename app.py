@@ -32,6 +32,7 @@ from gachthefast_logic import (
     classify_charging_response as classify_gachthefast_charging_response,
     verify_callback_sign as verify_gachthefast_callback_sign,
     callback_matches_provider_check as gachthefast_callback_matches_check,
+    build_bot_callback_delivery as build_gachthefast_bot_callback_delivery,
 )
 
 # 2FA (TOTP) + QR code — optional but recommended
@@ -1183,6 +1184,10 @@ col_bot_card_topups = db["bot_card_topups"]
 col_bot_card_topups.create_index("request_id", unique=True)
 col_bot_card_topups.create_index("card_fingerprint", unique=True, sparse=True)
 col_bot_card_topups.create_index([("created_at", -1)])
+col_bot_callback_outbox = db["bot_card_callback_outbox"]
+col_bot_callback_outbox.create_index("event_id", unique=True)
+col_bot_callback_outbox.create_index([("status", 1), ("next_attempt_at", 1)])
+
 
 
 def _bot_gtf_authorized():
@@ -1459,26 +1464,92 @@ def _read_gachthefast_callback_data():
     )
 
 
-def _relay_gachthefast_to_bot(data):
-    """Không phải đơn của web -> chuyển tiếp cho bot Discord (gachthefast chỉ cho 1 link callback cố định)."""
-    bot_url = get_config().get("bot_callback_url", "").strip()
-    if not bot_url:
+def _deliver_gachthefast_bot_callback(event_id):
+    """Deliver one durable callback event; failed sends remain queued for the monitor."""
+    now = datetime.now(timezone.utc)
+    lease_until = now + timedelta(minutes=2)
+    claimed = col_bot_callback_outbox.update_one(
+        {
+            "event_id": event_id,
+            "$or": [
+                {"status": "pending", "next_attempt_at": {"$lte": now}},
+                {"status": "sending", "lease_until": {"$lte": now}},
+            ],
+        },
+        {"$set": {
+            "status": "sending", "last_attempt_at": now,
+            "lease_until": lease_until,
+        }, "$inc": {"attempts": 1}},
+    )
+    if claimed.modified_count != 1:
+        current = col_bot_callback_outbox.find_one({"event_id": event_id}) or {}
+        return current.get("status") == "sent"
+
+    event = col_bot_callback_outbox.find_one({"event_id": event_id}) or {}
+    cfg = get_config()
+    bot_url = str(cfg.get("bot_callback_url", "") or "").strip()
+    relay_token = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
+    if not bot_url or not relay_token:
+        col_bot_callback_outbox.update_one(
+            {"event_id": event_id, "status": "sending"},
+            {"$set": {"status": "pending", "next_attempt_at": now + timedelta(seconds=60),
+                      "lease_until": None, "last_error": "bot_relay_not_configured"}},
+        )
         return False
+
     try:
         import urllib.request
-        relay_token = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
-        if not relay_token:
-            print("[gachthefast] bot relay token is not configured")
-            return False
         req = urllib.request.Request(
-            bot_url, data=json.dumps(data).encode("utf-8"),
+            bot_url,
+            data=json.dumps(event.get("payload") or {}).encode("utf-8"),
             headers={"Content-Type": "application/json",
-                     "X-Narri-Relay-Token": relay_token}, method="POST",
+                     "X-Narri-Relay-Token": relay_token},
+            method="POST",
         )
         with urllib.request.urlopen(req, timeout=8) as response:
-            return 200 <= getattr(response, "status", 200) < 300
-    except Exception as e:
-        print(f"[gachthefast] relay to bot failed: {e}")
+            raw = response.read(2000).decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw else {}
+            if not (200 <= response.status < 300) or parsed.get("success") is not True:
+                raise RuntimeError(f"bot_ack_not_confirmed_http_{response.status}")
+        col_bot_callback_outbox.update_one(
+            {"event_id": event_id, "status": "sending"},
+            {"$set": {"status": "sent", "sent_at": datetime.now(timezone.utc),
+                      "lease_until": None, "last_error": None}},
+        )
+        return True
+    except Exception as exc:
+        col_bot_callback_outbox.update_one(
+            {"event_id": event_id, "status": "sending"},
+            {"$set": {"status": "pending", "next_attempt_at": datetime.now(timezone.utc) + timedelta(seconds=60),
+                      "lease_until": None, "last_error": str(exc)[:300]}},
+        )
+        print(f"[gachthefast][bot-outbox] delivery pending for event {event_id[:12]}: {type(exc).__name__}")
+        return False
+
+
+def _relay_gachthefast_to_bot(data):
+    """Persist a minimal callback event before ACK; the monitor retries delivery independently of GTF."""
+    request_id = str(data.get("request_id", "")).strip()
+    if not request_id or not col_bot_card_topups.find_one({"request_id": request_id}):
+        return False
+    try:
+        event_id, payload = build_gachthefast_bot_callback_delivery(data)
+        now = datetime.now(timezone.utc)
+        col_bot_callback_outbox.update_one(
+            {"event_id": event_id},
+            {"$setOnInsert": {
+                "event_id": event_id, "request_id": request_id, "payload": payload,
+                "status": "pending", "attempts": 0, "created_at": now,
+                "next_attempt_at": now,
+            }},
+            upsert=True,
+        )
+        # Once durably stored, the provider callback can be acknowledged even if
+        # Cloud Store is temporarily unavailable; MongoDB-backed monitor retries it.
+        _deliver_gachthefast_bot_callback(event_id)
+        return True
+    except Exception as exc:
+        print(f"[gachthefast][bot-outbox] could not persist callback: {type(exc).__name__}")
         return False
 
 
@@ -3877,6 +3948,18 @@ def _stale_gachthefast_settlement_monitor():
                 pending_checked += 1
                 if _deliver_gachthefast_review_outbox(topup["_id"]):
                     delivered += 1
+
+            # Independently retry durable Discord callback deliveries. This queue
+            # prevents lost credits when GTF does not retry a callback after HTTP 503.
+            callback_now = datetime.now(timezone.utc)
+            callback_pending = col_bot_callback_outbox.find({
+                "$or": [
+                    {"status": "pending", "next_attempt_at": {"$lte": callback_now}},
+                    {"status": "sending", "lease_until": {"$lte": callback_now}},
+                ],
+            }).limit(10)
+            for callback_event in callback_pending:
+                _deliver_gachthefast_bot_callback(callback_event["event_id"])
 
             print(
                 "[gachthefast][review-monitor] heartbeat "
