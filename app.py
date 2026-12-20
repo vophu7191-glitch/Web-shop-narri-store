@@ -30,6 +30,8 @@ from gachthefast_logic import (
     parse_callback_payload as parse_gachthefast_callback,
     record_processing_error as record_gachthefast_processing_error,
     classify_charging_response as classify_gachthefast_charging_response,
+    verify_callback_sign as verify_gachthefast_callback_sign,
+    callback_matches_provider_check as gachthefast_callback_matches_check,
 )
 
 # 2FA (TOTP) + QR code — optional but recommended
@@ -1229,6 +1231,56 @@ def bot_gachthefast_fees():
     return jsonify({"ok": True, "fees": result})
 
 
+def _gachthefast_check_transaction(cfg, request_id):
+    """Fetch the authoritative provider-side result for one existing request_id."""
+    import urllib.parse
+    partner_id = str(cfg.get("gachthefast_partner_id", "") or "").strip()
+    partner_key = str(cfg.get("gachthefast_secret_key", "") or "")
+    request_id = str(request_id or "").strip()
+    if not partner_id or not partner_key or not request_id:
+        return None
+    command = "check"
+    sign = hashlib.md5((partner_key + command + partner_id + request_id).encode("utf-8")).hexdigest()
+    return _gachthefast_call_private(cfg, {
+        "command": command, "partner_id": partner_id, "request_id": request_id, "sign": sign,
+    })
+
+
+def _mark_gachthefast_callback_review(data, reason):
+    request_id = str(data.get("request_id", "")).strip()
+    if not request_id:
+        return
+    topup = col_card_topups.find_one({"request_id": request_id})
+    if topup:
+        changed = col_card_topups.update_one(
+            {"_id": topup.get("_id"), "status": {"$in": ["pending", "processing", "settling"]}},
+            {"$set": {"status": "review", "review_reason": reason,
+                      "review_alerted_at": datetime.now(timezone.utc)}},
+        )
+        if changed.modified_count == 1:
+            _on_gachthefast_review(topup, reason, {
+                "face_value": data.get("value"), "gachthefast_amount": data.get("amount"),
+            })
+        return
+    bot_topup = col_bot_card_topups.find_one({"request_id": request_id})
+    if bot_topup:
+        changed = col_bot_card_topups.update_one(
+            {"_id": bot_topup.get("_id"), "status": {"$in": ["submitting", "submitted", "unknown"]}},
+            {"$set": {"status": "review", "review_reason": reason,
+                      "callback_reviewed_at": datetime.now(timezone.utc)}},
+        )
+        if changed.modified_count == 1:
+            try:
+                notify_admins(
+                    kind="card_topup_review", title="⚠️ GạchTheFast cần đối soát",
+                    message=f"Yêu cầu {request_id} cần staff kiểm tra ({reason}).",
+                    url="/admin/recharges",
+                    meta={"request_id": request_id, "reason": reason, "status": "review"},
+                )
+            except Exception as exc:
+                print(f"[gachthefast][bot-review] notification failed: {exc}")
+
+
 def _gachthefast_call_private(cfg, params):
     """Submit a Discord card without ever logging the card fields or provider response body."""
     import urllib.request, urllib.parse
@@ -1574,10 +1626,23 @@ def gachthefast_callback():
 
 
 def _gachthefast_callback_impl():
-    """gachthefast gọi ngược route này khi xử lý xong thẻ (không có session -> không qua csrf_protect)."""
+    """Verify callback against GTF's authenticated check API before any wallet credit or relay."""
     cfg = get_config()
+    callback_data = _read_gachthefast_callback_data()
+    partner_key = cfg.get("gachthefast_secret_key", "")
+    # Invalid callback signatures are rejected by the normal handler without making
+    # an authenticated provider request.
+    if verify_gachthefast_callback_sign(partner_key, callback_data):
+        checked = _gachthefast_check_transaction(cfg, callback_data.get("request_id"))
+        if not gachthefast_callback_matches_check(callback_data, checked):
+            _mark_gachthefast_callback_review(callback_data, "provider_check_unavailable_or_mismatch")
+            return jsonify({"status": "review"}), 200
+        # Use provider-check fields for settlement; retain callback_sign only because
+        # GTF's documented callback signature covers code + serial, not money/status.
+        callback_data = dict(checked)
+        callback_data["callback_sign"] = _read_gachthefast_callback_data().get("callback_sign")
     body, http_status = handle_gachthefast_callback(
-        _read_gachthefast_callback_data(),
+        callback_data,
         topups=col_card_topups, users=col_users, recharges=col_recharges,
         partner_key=cfg.get("gachthefast_secret_key", ""),
         discounts=cfg.get("gachthefast_discount", {}) or {},
