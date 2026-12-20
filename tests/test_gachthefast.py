@@ -90,6 +90,40 @@ class FakeCollection:
             return FakeUpdateResult(0, 0)
 
 
+class ProviderCheckMatchingTests(unittest.TestCase):
+    def test_matching_authenticated_provider_check_is_accepted(self):
+        payload = {
+            "request_id": "req-1", "code": CODE, "serial": SERIAL, "telco": "VIETTEL",
+            "status": 2, "value": 20_000, "amount": 8_500,
+        }
+        checked = dict(payload, status="2", value="20000", amount="8500")
+        from gachthefast_logic import callback_matches_provider_check
+        self.assertTrue(callback_matches_provider_check(payload, checked))
+
+    def test_provider_check_must_match_every_settlement_field(self):
+        payload = {
+            "request_id": "req-1", "code": CODE, "serial": SERIAL, "telco": "VIETTEL",
+            "status": 2, "value": 20_000, "amount": 8_500,
+        }
+        from gachthefast_logic import callback_matches_provider_check
+        for field, value in (
+            ("request_id", "other"), ("code", "different"), ("serial", "different"),
+            ("telco", "MOBIFONE"), ("status", 1), ("value", 50_000), ("amount", 9_000),
+        ):
+            with self.subTest(field=field):
+                self.assertFalse(callback_matches_provider_check(payload, dict(payload, **{field: value})))
+
+    def test_missing_or_malformed_provider_check_is_rejected(self):
+        from gachthefast_logic import callback_matches_provider_check
+        self.assertFalse(callback_matches_provider_check({}, {}))
+        self.assertFalse(callback_matches_provider_check(None, {}))
+        payload = {
+            "request_id": "req-1", "code": CODE, "serial": SERIAL, "telco": "VIETTEL",
+            "status": 1, "value": 10_000, "amount": 8_050,
+        }
+        self.assertFalse(callback_matches_provider_check(payload, dict(payload, amount="8050.5")))
+
+
 class CallbackHarness:
     def __init__(self, discount=23, declared_value=10_000):
         self.topups = FakeCollection([{
