@@ -143,6 +143,20 @@ class CallbackHarness:
 
 
 class GachTheFastCreditTests(unittest.TestCase):
+
+    def test_discord_callback_relay_failure_is_not_acknowledged(self):
+        harness = CallbackHarness()
+        harness.topups = FakeCollection()
+        data = harness.payload(request_id="discord-request-1")
+        body, status = handle_callback(
+            data, topups=harness.topups, users=harness.users, recharges=harness.recharges,
+            partner_key=PARTNER_KEY, discounts=harness.discounts,
+            now=lambda: "now", new_id=harness.new_id, relay=lambda _data: False,
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(body, {"status": "relay_failed"})
+        self.assertEqual(harness.balance, 0)
+
     def test_viettel_examples_at_23_percent_target(self):
         cases = [
             (10_000, 8_050, 7_700, 350),
