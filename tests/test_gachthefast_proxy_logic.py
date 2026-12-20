@@ -30,6 +30,20 @@ class BotCallbackDeliveryPayloadTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 build_bot_callback_delivery(payload)
 
+    def test_review_delivery_contains_no_unverified_settlement_fields(self):
+        from gachthefast_logic import build_bot_callback_delivery
+        event_id, payload = build_bot_callback_delivery({
+            "request_id": "CS1234567890",
+            "status": "review",
+            "telco": "VIETTEL",
+        })
+        self.assertEqual(payload, {
+            "request_id": "CS1234567890",
+            "status": "review",
+            "telco": "VIETTEL",
+        })
+        self.assertEqual(len(event_id), 64)
+
 
 class GachTheFastProxyLogicTests(unittest.TestCase):
     def test_fee_parser_keeps_each_denomination(self):
