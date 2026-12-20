@@ -29,6 +29,7 @@ from gachthefast_logic import (
     handle_callback as handle_gachthefast_callback,
     parse_callback_payload as parse_gachthefast_callback,
     record_processing_error as record_gachthefast_processing_error,
+    classify_charging_response as classify_gachthefast_charging_response,
 )
 
 # 2FA (TOTP) + QR code — optional but recommended
@@ -1321,19 +1322,32 @@ def bot_gachthefast_charge():
         "sign": gachthefast_sign(cfg, code, serial), "command": "charging",
     }
     result = _gachthefast_call_private(cfg, params)
-    if not isinstance(result, dict):
+    submission_state, provider_status = classify_gachthefast_charging_response(result)
+    if submission_state == "unknown":
         col_bot_card_topups.update_one(
             {"request_id": request_id, "status": "submitting"},
-            {"$set": {"status": "unknown", "updated_at": datetime.now(timezone.utc)}},
+            {"$set": {"status": "unknown", "provider_trans_id": (result or {}).get("trans_id"),
+                      "provider_response_status": provider_status,
+                      "updated_at": datetime.now(timezone.utc)}},
         )
         return jsonify({"ok": True, "status": "unknown", "request_id": request_id}), 202
+    if submission_state == "failed":
+        col_bot_card_topups.update_one(
+            {"request_id": request_id, "status": "submitting"},
+            {"$set": {"status": "failed", "provider_trans_id": (result or {}).get("trans_id"),
+                      "provider_response_status": provider_status,
+                      "updated_at": datetime.now(timezone.utc)}},
+        )
+        return jsonify({"ok": False, "status": "failed", "provider_status": provider_status,
+                        "request_id": request_id}), 422
     col_bot_card_topups.update_one(
         {"request_id": request_id, "status": "submitting"},
         {"$set": {"status": "submitted", "provider_trans_id": result.get("trans_id"),
-                  "provider_response_code": result.get("code"),
+                  "provider_response_status": provider_status,
                   "updated_at": datetime.now(timezone.utc)}},
     )
-    return jsonify({"ok": True, "status": "submitted", "request_id": request_id}), 202
+    return jsonify({"ok": True, "status": "submitted", "provider_status": provider_status,
+                    "request_id": request_id}), 202
 
 
 @app.route("/wallet/charge-card", methods=["POST"])
