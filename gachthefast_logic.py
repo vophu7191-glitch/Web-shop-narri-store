@@ -102,6 +102,28 @@ def normalize_callback_result(data):
     }
 
 
+def callback_matches_provider_check(callback, checked):
+    """Require the provider's authenticated check result to match callback settlement fields."""
+    if not isinstance(callback, dict) or not isinstance(checked, dict):
+        return False
+    if str(callback.get("request_id", "")).strip() != str(checked.get("request_id", "")).strip():
+        return False
+    if str(callback.get("code", "")) != str(checked.get("code", "")):
+        return False
+    if str(callback.get("serial", "")) != str(checked.get("serial", "")):
+        return False
+    if str(callback.get("telco", "")).strip().lower() != str(checked.get("telco", "")).strip().lower():
+        return False
+    if str(callback.get("status", "")).strip() != str(checked.get("status", "")).strip():
+        return False
+    for field in ("value", "amount"):
+        left = parse_strict_int(callback.get(field))
+        right = parse_strict_int(checked.get(field))
+        if left is None or right is None or left != right:
+            return False
+    return True
+
+
 def claim_pending_topup(collection, topup_id, processing_started_at=None, callback_result=None):
     """Atomically let only one callback move a top-up from pending to processing."""
     fields = {"status": "processing"}
