@@ -1,6 +1,6 @@
 import unittest
 
-from gachthefast_logic import parse_getfee_response, verify_callback_sign
+from gachthefast_logic import (\n    classify_charging_response, parse_getfee_response, verify_callback_sign,\n)
 
 
 class GachTheFastProxyLogicTests(unittest.TestCase):
@@ -25,7 +25,19 @@ class GachTheFastProxyLogicTests(unittest.TestCase):
         }, {"VIETTEL": "viettel"})
         self.assertEqual(parsed["viettel"]["by_value"], {10000: 10})
 
-    def test_provider_callback_signature_must_match(self):
+
+    def test_charging_response_statuses_are_classified_safely(self):
+        self.assertEqual(classify_charging_response({"status": 99}), ("submitted", 99))
+        self.assertEqual(classify_charging_response({"status": "1"}), ("submitted", 1))
+        self.assertEqual(classify_charging_response({"status": 2}), ("submitted", 2))
+        for status in (3, 4, 100, 101, 102, 103, 104):
+            self.assertEqual(classify_charging_response({"status": status}), ("failed", status))
+
+    def test_malformed_or_unknown_charging_response_is_not_accepted(self):
+        self.assertEqual(classify_charging_response(None), ("unknown", None))
+        self.assertEqual(classify_charging_response({"code": 0}), ("unknown", None))
+        self.assertEqual(classify_charging_response({"status": "garbage"}), ("unknown", None))
+\n    def test_provider_callback_signature_must_match(self):
         import hashlib
         key, code, serial = "secret", "CARD123456", "SERIAL123456"
         signature = hashlib.md5((key + code + serial).encode()).hexdigest()
