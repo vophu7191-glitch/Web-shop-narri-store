@@ -149,8 +149,14 @@ def handle_callback(data, *, topups, users, recharges, partner_key, discounts, n
     topup = topups.find_one({"request_id": request_id}) if request_id else None
     if not topup:
         # Not a website top-up -> forward to the Discord bot (GTF allows one fixed callback URL).
+        # Never acknowledge a callback that could not be delivered to the bot.
         if relay:
-            relay(data)
+            try:
+                delivered = relay(data)
+            except Exception:
+                delivered = False
+            if delivered is False:
+                return {"status": "relay_failed"}, 503
         return {"status": "ignored"}, 200
 
     # A valid signature for another card must not settle this request_id.
