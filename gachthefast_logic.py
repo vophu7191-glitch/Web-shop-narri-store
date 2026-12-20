@@ -405,3 +405,24 @@ def parse_getfee_response(data, telco_to_key):
             "source": "api",
         }
     return fees
+
+
+CHARGING_ACCEPTED_STATUSES = (1, 2, 99)
+CHARGING_FAILED_STATUSES = (3, 4, 100, 101, 102, 103, 104)
+
+
+def classify_charging_response(response):
+    """Classify the immediate charging API response without treating arbitrary JSON as accepted.
+
+    The provider uses status 99 for pending, 1/2 for card outcomes, 3/4 for
+    invalid/maintenance cards, and 100-104 for request-level errors.
+    Unknown or malformed responses remain unknown and must never be retried blindly.
+    """
+    if not isinstance(response, dict):
+        return "unknown", None
+    status = parse_strict_int(response.get("status"))
+    if status in CHARGING_ACCEPTED_STATUSES:
+        return "submitted", status
+    if status in CHARGING_FAILED_STATUSES:
+        return "failed", status
+    return "unknown", status
