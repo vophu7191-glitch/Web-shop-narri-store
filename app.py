@@ -1756,10 +1756,11 @@ def _gachthefast_callback_impl():
                     callback_data, "provider_check_unavailable_or_mismatch"
                 )
                 return jsonify({"status": "review"}), 200
-            # Use provider-check fields for settlement; retain callback_sign only because
-            # GTF's callback signature covers code + serial, not money/status.
+            # Use provider-check fields for settlement; retain the original callback
+            # signature because GTF signs code + serial, not money/status.
+            callback_sign = callback_data.get("callback_sign")
             callback_data = dict(checked)
-            callback_data["callback_sign"] = callback_data.get("callback_sign") or ""
+            callback_data["callback_sign"] = callback_sign
     body, http_status = handle_gachthefast_callback(
         callback_data,
         topups=col_card_topups, users=col_users, recharges=col_recharges,
