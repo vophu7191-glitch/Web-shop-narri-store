@@ -15,6 +15,7 @@ from gachthefast_logic import (
     verify_callback_sign,
     encrypt_card_credentials,
     decrypt_card_credentials,
+    build_provider_check_params,
 )
 
 PARTNER_KEY = "partner-secret"
@@ -91,6 +92,29 @@ class FakeCollection:
                 return FakeUpdateResult(0, 0, doc.get("_id"))
             return FakeUpdateResult(0, 0)
 
+
+
+
+class ProviderCheckRequestTests(unittest.TestCase):
+    def test_builds_exact_documented_check_request(self):
+        params = build_provider_check_params(
+            PARTNER_KEY, "partner-123",
+            {"request_id": "req-abc", "telco": "VIETTEL", "declared_value": 50000},
+            {"code": CODE, "serial": SERIAL},
+        )
+        self.assertEqual(params, {
+            "telco": "VIETTEL", "code": CODE, "serial": SERIAL,
+            "amount": "50000", "request_id": "req-abc", "partner_id": "partner-123",
+            "sign": sign(), "command": "check",
+        })
+
+    def test_invalid_check_request_is_rejected(self):
+        with self.assertRaises(ValueError):
+            build_provider_check_params(PARTNER_KEY, "pid", {}, {"code": CODE, "serial": SERIAL})
+        with self.assertRaises(ValueError):
+            build_provider_check_params(PARTNER_KEY, "pid",
+                {"request_id": "r", "telco": "VIETTEL", "declared_value": 0},
+                {"code": CODE, "serial": SERIAL})
 
 
 class EncryptedCardCredentialTests(unittest.TestCase):
