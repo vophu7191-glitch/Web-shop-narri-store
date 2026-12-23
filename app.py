@@ -1689,6 +1689,7 @@ def gachthefast_callback():
         # Chính sách khôi phục: đơn đã claim vẫn giữ "processing" (ghi lại lỗi) để
         # callback sau có CÙNG kết quả đã ký tiếp tục xử lý; cộng ví/lịch sử idempotent.
         # Callback có kết quả khác sẽ đưa đơn sang review, không ghi đè.
+        durable_ack = False
         try:
             callback_request_id = str(_read_gachthefast_callback_data().get("request_id", ""))
             record_gachthefast_processing_error(
@@ -1708,10 +1709,32 @@ def gachthefast_callback():
                         "target_discount_pct": current.get("target_discount_pct"),
                     },
                 )
+                current = col_card_topups.find_one({"request_id": callback_request_id})
+            # ACK only after a durable terminal/review record or relay outbox exists.
+            durable_ack = bool(
+                current
+                and (
+                    current.get("status") in {"success", "failed"}
+                    or (
+                        current.get("status") == "review"
+                        and isinstance(current.get("review_delivery"), dict)
+                        and current["review_delivery"].get("event_id")
+                    )
+                )
+            )
+            if not durable_ack and callback_request_id:
+                bot_topup = col_bot_card_topups.find_one({"request_id": callback_request_id})
+                callback_outbox = col_bot_callback_outbox.find_one({"request_id": callback_request_id})
+                durable_ack = bool(
+                    (bot_topup and bot_topup.get("status") == "review")
+                    or callback_outbox
+                )
         except Exception:
             traceback.print_exc()
-        # Do not ACK a callback whose processing/persistence failed. GTF must retry;
-        # settlement claims and wallet credits are idempotent, so retrying is safe.
+        if durable_ack:
+            return jsonify({"status": "error"}), 200
+        # No durable result exists: ask GTF to retry. Settlement claims and wallet
+        # credits are idempotent, so retrying the same signed callback is safe.
         return jsonify({"status": "error"}), 503
 
 
