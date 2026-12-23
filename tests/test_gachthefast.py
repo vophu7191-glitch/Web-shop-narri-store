@@ -13,6 +13,8 @@ from gachthefast_logic import (
     parse_strict_int,
     record_processing_error,
     verify_callback_sign,
+    encrypt_card_credentials,
+    decrypt_card_credentials,
 )
 
 PARTNER_KEY = "partner-secret"
@@ -88,6 +90,37 @@ class FakeCollection:
                 self.docs.append(doc)
                 return FakeUpdateResult(0, 0, doc.get("_id"))
             return FakeUpdateResult(0, 0)
+
+
+
+class EncryptedCardCredentialTests(unittest.TestCase):
+    def test_card_credentials_round_trip_without_plaintext_storage(self):
+        from cryptography.fernet import Fernet
+        key = Fernet.generate_key()
+        token = encrypt_card_credentials(key, CODE, SERIAL)
+        self.assertNotIn(CODE, token)
+        self.assertNotIn(SERIAL, token)
+        self.assertEqual(decrypt_card_credentials(key, token),
+                         {"code": CODE, "serial": SERIAL})
+
+    def test_wrong_key_or_corrupted_token_fails_closed(self):
+        from cryptography.fernet import Fernet
+        key = Fernet.generate_key()
+        other_key = Fernet.generate_key()
+        token = encrypt_card_credentials(key, CODE, SERIAL)
+        with self.assertRaises(ValueError):
+            decrypt_card_credentials(other_key, token)
+        with self.assertRaises(ValueError):
+            decrypt_card_credentials(key, token[:-4] + "xxxx")
+        with self.assertRaises(ValueError):
+            encrypt_card_credentials("", CODE, SERIAL)
+
+    def test_encrypted_fields_are_required_for_provider_check(self):
+        # Legacy records without encrypted credentials cannot be checked and must
+        # be routed to review by the callback handler, never guessed/credited.
+        from gachthefast_logic import decrypt_card_credentials
+        with self.assertRaises(ValueError):
+            decrypt_card_credentials(b"", None)
 
 
 class ProviderCheckMatchingTests(unittest.TestCase):
