@@ -16,6 +16,7 @@ Terminal top-ups (success/failed/review) are never modified by a callback.
 """
 import hashlib
 import hmac
+import json
 import math
 from decimal import Decimal, InvalidOperation
 
@@ -102,6 +103,60 @@ def normalize_callback_result(data):
     }
 
 
+def build_bot_callback_delivery(data):
+    """Build a minimal durable relay payload without card code or serial."""
+    if not isinstance(data, dict):
+        raise ValueError("invalid_callback_payload")
+    request_id = str(data.get("request_id", "")).strip()
+    status = str(data.get("status", "")).strip()
+    if not request_id or not status:
+        raise ValueError("missing_callback_identity")
+    payload = {
+        "request_id": request_id,
+        "status": status,
+        "telco": str(data.get("telco", "")).strip(),
+    }
+    for field in ("value", "amount"):
+        raw = data.get(field)
+        parsed = parse_strict_int(raw)
+        if raw is not None and parsed is None:
+            raise ValueError("invalid_callback_money_field")
+        if parsed is not None:
+            payload[field] = parsed
+    trans_id = data.get("trans_id")
+    if trans_id is not None:
+        payload["trans_id"] = str(trans_id)[:128]
+    event_id = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return event_id, payload
+
+
+def callback_matches_provider_check(callback, checked):
+    """Match callback settlement fields against the provider's authenticated check response."""
+    if not isinstance(callback, dict) or not isinstance(checked, dict):
+        return False
+    for field in ("request_id", "code", "serial"):
+        if str(callback.get(field, "")).strip() != str(checked.get(field, "")).strip():
+            return False
+    if str(callback.get("telco", "")).strip().lower() != str(checked.get("telco", "")).strip().lower():
+        return False
+    if str(callback.get("status", "")).strip() != str(checked.get("status", "")).strip():
+        return False
+    for field in ("value", "amount"):
+        left = parse_strict_int(callback.get(field))
+        right = parse_strict_int(checked.get(field))
+        if left is None or right is None or left != right:
+            return False
+    # The collection exposes declared_value separately from the actual card value.
+    if callback.get("declared_value") is not None or checked.get("declared_value") is not None:
+        left = parse_strict_int(callback.get("declared_value"))
+        right = parse_strict_int(checked.get("declared_value"))
+        if left is None or right is None or left != right:
+            return False
+    return True
+
+
 def claim_pending_topup(collection, topup_id, processing_started_at=None, callback_result=None):
     """Atomically let only one callback move a top-up from pending to processing."""
     fields = {"status": "processing"}
@@ -149,8 +204,14 @@ def handle_callback(data, *, topups, users, recharges, partner_key, discounts, n
     topup = topups.find_one({"request_id": request_id}) if request_id else None
     if not topup:
         # Not a website top-up -> forward to the Discord bot (GTF allows one fixed callback URL).
+        # Never acknowledge a callback that could not be delivered to the bot.
         if relay:
-            relay(data)
+            try:
+                delivered = relay(data)
+            except Exception:
+                delivered = False
+            if delivered is False:
+                return {"status": "relay_failed"}, 503
         return {"status": "ignored"}, 200
 
     # A valid signature for another card must not settle this request_id.
@@ -405,3 +466,73 @@ def parse_getfee_response(data, telco_to_key):
             "source": "api",
         }
     return fees
+
+
+CHARGING_ACCEPTED_STATUSES = (1, 2, 99)
+CHARGING_FAILED_STATUSES = (3, 4, 100, 101, 102, 103, 104)
+
+
+def classify_charging_response(response):
+    """Classify the immediate charging API response without treating arbitrary JSON as accepted.
+
+    The provider uses status 99 for pending, 1/2 for card outcomes, 3/4 for
+    invalid/maintenance cards, and 100-104 for request-level errors.
+    Unknown or malformed responses remain unknown and must never be retried blindly.
+    """
+    if not isinstance(response, dict):
+        return "unknown", None
+    status = parse_strict_int(response.get("status"))
+    if status in CHARGING_ACCEPTED_STATUSES:
+        return "submitted", status
+    if status in CHARGING_FAILED_STATUSES:
+        return "failed", status
+    return "unknown", status
+
+
+def encrypt_card_credentials(fernet_key, code, serial):
+    """Encrypt card credentials as one authenticated Fernet token for database storage."""
+    from cryptography.fernet import Fernet
+    if not fernet_key:
+        raise ValueError("missing_card_encryption_key")
+    payload = json.dumps(
+        {"code": str(code), "serial": str(serial)},
+        separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")
+    return Fernet(fernet_key).encrypt(payload).decode("ascii")
+
+
+def decrypt_card_credentials(fernet_key, token):
+    """Decrypt a stored card credential token; malformed keys/tokens fail closed."""
+    from cryptography.fernet import Fernet, InvalidToken
+    if not fernet_key or not token:
+        raise ValueError("missing_encrypted_card_credentials")
+    try:
+        payload = Fernet(fernet_key).decrypt(str(token).encode("ascii"))
+        data = json.loads(payload.decode("utf-8"))
+    except (ValueError, TypeError, UnicodeError, InvalidToken, json.JSONDecodeError):
+        raise ValueError("invalid_encrypted_card_credentials") from None
+    if not isinstance(data, dict) or not data.get("code") or not data.get("serial"):
+        raise ValueError("invalid_encrypted_card_credentials")
+    return {"code": str(data["code"]), "serial": str(data["serial"])}
+
+def build_provider_check_params(partner_key, partner_id, topup, card_credentials):
+    """Build the exact CARD PARTNER API command=check form fields."""
+    if not partner_key or not partner_id or not isinstance(topup, dict) or not isinstance(card_credentials, dict):
+        raise ValueError("missing_provider_check_fields")
+    code = str(card_credentials.get("code", "")).strip()
+    serial = str(card_credentials.get("serial", "")).strip()
+    request_id = str(topup.get("request_id", "")).strip()
+    telco = str(topup.get("telco", "")).strip()
+    amount = parse_strict_int(topup.get("declared_value"))
+    if not code or not serial or not request_id or not telco or amount is None or amount <= 0:
+        raise ValueError("invalid_provider_check_fields")
+    return {
+        "telco": telco,
+        "code": code,
+        "serial": serial,
+        "amount": str(amount),
+        "request_id": request_id,
+        "partner_id": str(partner_id).strip(),
+        "sign": expected_callback_sign(partner_key, code, serial),
+        "command": "check",
+    }

@@ -13,6 +13,9 @@ from gachthefast_logic import (
     parse_strict_int,
     record_processing_error,
     verify_callback_sign,
+    encrypt_card_credentials,
+    decrypt_card_credentials,
+    build_provider_check_params,
 )
 
 PARTNER_KEY = "partner-secret"
@@ -90,6 +93,94 @@ class FakeCollection:
             return FakeUpdateResult(0, 0)
 
 
+
+
+class ProviderCheckRequestTests(unittest.TestCase):
+    def test_builds_exact_documented_check_request(self):
+        params = build_provider_check_params(
+            PARTNER_KEY, "partner-123",
+            {"request_id": "req-abc", "telco": "VIETTEL", "declared_value": 50000},
+            {"code": CODE, "serial": SERIAL},
+        )
+        self.assertEqual(params, {
+            "telco": "VIETTEL", "code": CODE, "serial": SERIAL,
+            "amount": "50000", "request_id": "req-abc", "partner_id": "partner-123",
+            "sign": sign(), "command": "check",
+        })
+
+    def test_invalid_check_request_is_rejected(self):
+        with self.assertRaises(ValueError):
+            build_provider_check_params(PARTNER_KEY, "pid", {}, {"code": CODE, "serial": SERIAL})
+        with self.assertRaises(ValueError):
+            build_provider_check_params(PARTNER_KEY, "pid",
+                {"request_id": "r", "telco": "VIETTEL", "declared_value": 0},
+                {"code": CODE, "serial": SERIAL})
+
+
+class EncryptedCardCredentialTests(unittest.TestCase):
+    def test_card_credentials_round_trip_without_plaintext_storage(self):
+        from cryptography.fernet import Fernet
+        key = Fernet.generate_key()
+        token = encrypt_card_credentials(key, CODE, SERIAL)
+        self.assertNotIn(CODE, token)
+        self.assertNotIn(SERIAL, token)
+        self.assertEqual(decrypt_card_credentials(key, token),
+                         {"code": CODE, "serial": SERIAL})
+
+    def test_wrong_key_or_corrupted_token_fails_closed(self):
+        from cryptography.fernet import Fernet
+        key = Fernet.generate_key()
+        other_key = Fernet.generate_key()
+        token = encrypt_card_credentials(key, CODE, SERIAL)
+        with self.assertRaises(ValueError):
+            decrypt_card_credentials(other_key, token)
+        with self.assertRaises(ValueError):
+            decrypt_card_credentials(key, token[:-4] + "xxxx")
+        with self.assertRaises(ValueError):
+            encrypt_card_credentials("", CODE, SERIAL)
+
+    def test_encrypted_fields_are_required_for_provider_check(self):
+        # Legacy records without encrypted credentials cannot be checked and must
+        # be routed to review by the callback handler, never guessed/credited.
+        from gachthefast_logic import decrypt_card_credentials
+        with self.assertRaises(ValueError):
+            decrypt_card_credentials(b"", None)
+
+
+class ProviderCheckMatchingTests(unittest.TestCase):
+    def test_matching_authenticated_provider_check_is_accepted(self):
+        payload = {
+            "request_id": "req-1", "code": CODE, "serial": SERIAL, "telco": "VIETTEL",
+            "status": 2, "value": 20_000, "amount": 8_500,
+        }
+        checked = dict(payload, status="2", value="20000", amount="8500")
+        from gachthefast_logic import callback_matches_provider_check
+        self.assertTrue(callback_matches_provider_check(payload, checked))
+
+    def test_provider_check_must_match_every_settlement_field(self):
+        payload = {
+            "request_id": "req-1", "code": CODE, "serial": SERIAL, "telco": "VIETTEL",
+            "status": 2, "value": 20_000, "amount": 8_500,
+        }
+        from gachthefast_logic import callback_matches_provider_check
+        for field, value in (
+            ("request_id", "other"), ("code", "different"), ("serial", "different"),
+            ("telco", "MOBIFONE"), ("status", 1), ("value", 50_000), ("amount", 9_000),
+        ):
+            with self.subTest(field=field):
+                self.assertFalse(callback_matches_provider_check(payload, dict(payload, **{field: value})))
+
+    def test_missing_or_malformed_provider_check_is_rejected(self):
+        from gachthefast_logic import callback_matches_provider_check
+        self.assertFalse(callback_matches_provider_check({}, {}))
+        self.assertFalse(callback_matches_provider_check(None, {}))
+        payload = {
+            "request_id": "req-1", "code": CODE, "serial": SERIAL, "telco": "VIETTEL",
+            "status": 1, "value": 10_000, "amount": 8_050,
+        }
+        self.assertFalse(callback_matches_provider_check(payload, dict(payload, amount="8050.5")))
+
+
 class CallbackHarness:
     def __init__(self, discount=23, declared_value=10_000):
         self.topups = FakeCollection([{
@@ -143,6 +234,20 @@ class CallbackHarness:
 
 
 class GachTheFastCreditTests(unittest.TestCase):
+
+    def test_discord_callback_relay_failure_is_not_acknowledged(self):
+        harness = CallbackHarness()
+        harness.topups = FakeCollection()
+        data = harness.payload(request_id="discord-request-1")
+        body, status = handle_callback(
+            data, topups=harness.topups, users=harness.users, recharges=harness.recharges,
+            partner_key=PARTNER_KEY, discounts=harness.discounts,
+            now=lambda: "now", new_id=harness.new_id, relay=lambda _data: False,
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(body, {"status": "relay_failed"})
+        self.assertEqual(harness.balance, 0)
+
     def test_viettel_examples_at_23_percent_target(self):
         cases = [
             (10_000, 8_050, 7_700, 350),

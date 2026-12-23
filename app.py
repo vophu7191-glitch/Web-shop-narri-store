@@ -29,6 +29,13 @@ from gachthefast_logic import (
     handle_callback as handle_gachthefast_callback,
     parse_callback_payload as parse_gachthefast_callback,
     record_processing_error as record_gachthefast_processing_error,
+    classify_charging_response as classify_gachthefast_charging_response,
+    verify_callback_sign as verify_gachthefast_callback_sign,
+    callback_matches_provider_check as gachthefast_callback_matches_check,
+    build_bot_callback_delivery as build_gachthefast_bot_callback_delivery,
+    encrypt_card_credentials as encrypt_gachthefast_card_credentials,
+    decrypt_card_credentials as decrypt_gachthefast_card_credentials,
+    build_provider_check_params as build_gachthefast_provider_check_params,
 )
 
 # 2FA (TOTP) + QR code — optional but recommended
@@ -1170,6 +1177,276 @@ def _gachthefast_call(cfg, params):
         return None
 
 
+
+
+# ══════════════════════════════════════════════════════════════
+# PRIVATE GACHTHEFAST PROXY FOR CLOUD STORE DISCORD BOT
+# Uses Narri's existing GTF partner credentials; never exposes them.
+# ══════════════════════════════════════════════════════════════
+col_bot_card_topups = db["bot_card_topups"]
+col_bot_card_topups.create_index("request_id", unique=True)
+col_bot_card_topups.create_index("card_fingerprint", unique=True, sparse=True)
+col_bot_card_topups.create_index([("created_at", -1)])
+col_bot_callback_outbox = db["bot_card_callback_outbox"]
+col_bot_callback_outbox.create_index("event_id", unique=True)
+col_bot_callback_outbox.create_index([("status", 1), ("next_attempt_at", 1)])
+
+
+
+def _bot_gtf_authorized():
+    import hmac
+    expected = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
+    supplied = request.headers.get("X-Narri-Relay-Token", "").strip()
+    return bool(expected and supplied and hmac.compare_digest(expected, supplied))
+
+
+def _bot_gtf_json_error(message, status=400):
+    return jsonify({"ok": False, "error": message}), status
+
+
+@app.route("/api/bot/gachthefast/fees", methods=["GET"])
+def bot_gachthefast_fees():
+    if not _bot_gtf_authorized():
+        return _bot_gtf_json_error("unauthorized", 401)
+    cfg = get_config()
+    if not cfg.get("gachthefast_enabled") or not cfg.get("gachthefast_partner_id"):
+        return _bot_gtf_json_error("provider_disabled", 503)
+    fees = _gachthefast_fetch_fees(cfg)
+    if not isinstance(fees, dict):
+        return _bot_gtf_json_error("fee_table_unavailable", 503)
+    result = {}
+    for key, info in GACHTHEFAST_CARD_CATALOG.items():
+        if not info.get("confirmed"):
+            continue
+        row = fees.get(key)
+        by_value = row.get("by_value") if isinstance(row, dict) else None
+        if not isinstance(by_value, dict) or not by_value:
+            continue
+        safe_values = {}
+        for face_value, fee_pct in by_value.items():
+            try:
+                amount = int(face_value)
+                pct = float(fee_pct)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if amount > 0 and 0 <= pct <= 100:
+                safe_values[str(amount)] = pct
+        if safe_values:
+            result[key] = {"label": info["label"], "telco": info["telco_param"],
+                           "by_value": safe_values}
+    if not result:
+        return _bot_gtf_json_error("fee_table_empty", 503)
+    return jsonify({"ok": True, "fees": result})
+
+
+def _gachthefast_check_transaction(cfg, topup):
+    """Check one Discord card using the exact CARD PARTNER API contract."""
+    partner_id = str(cfg.get("gachthefast_partner_id", "") or "").strip()
+    partner_key = str(cfg.get("gachthefast_secret_key", "") or "")
+    request_id = str((topup or {}).get("request_id", "") or "").strip()
+    encryption_key = os.environ.get("GTF_CARD_ENCRYPTION_KEY", "").strip()
+    if not partner_id or not partner_key or not request_id or not encryption_key:
+        return None
+    try:
+        card = decrypt_gachthefast_card_credentials(
+            encryption_key, topup.get("card_credentials_encrypted")
+        )
+        amount = int(topup.get("declared_value"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    try:
+        params = build_gachthefast_provider_check_params(
+            partner_key, partner_id, topup, card
+        )
+    except (TypeError, ValueError):
+        return None
+    return _gachthefast_call_private(cfg, params)
+
+
+def _mark_gachthefast_callback_review(data, reason):
+    request_id = str(data.get("request_id", "")).strip()
+    if not request_id:
+        return
+    topup = col_card_topups.find_one({"request_id": request_id})
+    if topup:
+        changed = col_card_topups.update_one(
+            {"_id": topup.get("_id"), "status": {"$in": ["pending", "processing", "settling"]}},
+            {"$set": {"status": "review", "review_reason": reason,
+                      "review_alerted_at": datetime.now(timezone.utc)}},
+        )
+        if changed.modified_count == 1:
+            _on_gachthefast_review(topup, reason, {
+                "face_value": data.get("value"), "gachthefast_amount": data.get("amount"),
+            })
+        return
+    bot_topup = col_bot_card_topups.find_one({"request_id": request_id})
+    if bot_topup:
+        changed = col_bot_card_topups.update_one(
+            {"_id": bot_topup.get("_id"), "status": {"$in": ["submitting", "submitted", "unknown"]}},
+            {"$set": {"status": "review", "review_reason": reason,
+                      "callback_reviewed_at": datetime.now(timezone.utc),
+                      "review_relay_queued": False}},
+        )
+        if changed.modified_count == 1:
+            try:
+                notify_admins(
+                    kind="card_topup_review", title="⚠️ GạchTheFast cần đối soát",
+                    message=f"Yêu cầu {request_id} cần staff kiểm tra ({reason}).",
+                    url="/admin/recharges",
+                    meta={"request_id": request_id, "reason": reason, "status": "review"},
+                )
+            except Exception as exc:
+                print(f"[gachthefast][bot-review] notification failed: {exc}")
+
+            # Keep the Discord customer's request in sync without forwarding
+            # unverified settlement amounts or any card credentials.
+            try:
+                queued = _relay_gachthefast_to_bot({
+                    "request_id": request_id,
+                    "status": "review",
+                    "telco": bot_topup.get("telco", ""),
+                })
+                if queued:
+                    col_bot_card_topups.update_one(
+                        {"_id": bot_topup.get("_id"), "status": "review"},
+                        {"$set": {"review_relay_queued": True}},
+                    )
+            except Exception as exc:
+                print(f"[gachthefast][bot-review] relay enqueue failed: {type(exc).__name__}")
+
+
+def _gachthefast_call_private(cfg, params):
+    """Submit a Discord card without ever logging the card fields or provider response body."""
+    import urllib.request, urllib.parse
+    domain = (cfg.get("gachthefast_domain", "") or "gachthefast.com").strip()
+    domain = domain.replace("http://", "https://")
+    if not domain.startswith("http"):
+        domain = "https://" + domain
+    url = f"{domain}/chargingws/v2"
+    data = urllib.parse.urlencode(params).encode("utf-8")
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "NarriStore-CloudProxy/1.0",
+        "Accept": "application/json",
+    }
+    try:
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        # Do not log exceptions or response bodies: provider errors can echo card data.
+        return None
+
+
+@app.route("/api/bot/gachthefast/charge", methods=["POST"])
+def bot_gachthefast_charge():
+    if not _bot_gtf_authorized():
+        return _bot_gtf_json_error("unauthorized", 401)
+    cfg = get_config()
+    if not cfg.get("gachthefast_enabled") or not cfg.get("gachthefast_partner_id"):
+        return _bot_gtf_json_error("provider_disabled", 503)
+    # Bot card credentials must never be stored in plaintext. Fail closed until
+    # the Fernet key is configured on the Narri Store Render service.
+    if not os.environ.get("GTF_CARD_ENCRYPTION_KEY", "").strip():
+        return _bot_gtf_json_error("card_encryption_not_configured", 503)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _bot_gtf_json_error("invalid_payload")
+    card_key = str(payload.get("telco", "")).strip().lower()
+    card_info = GACHTHEFAST_CARD_CATALOG.get(card_key)
+    if not card_info or not card_info.get("confirmed"):
+        return _bot_gtf_json_error("unsupported_telco")
+    request_id = str(payload.get("request_id", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", request_id):
+        return _bot_gtf_json_error("invalid_request_id")
+    raw_amount = payload.get("amount")
+    if isinstance(raw_amount, bool) or not re.fullmatch(r"[0-9]{1,8}", str(raw_amount or "")):
+        return _bot_gtf_json_error("invalid_amount")
+    amount = int(raw_amount)
+    code = str(payload.get("code", "")).strip()
+    serial = str(payload.get("serial", "")).strip()
+    if not (1000 <= amount <= 10000000
+            and re.fullmatch(r"[A-Za-z0-9]{6,64}", code)
+            and re.fullmatch(r"[A-Za-z0-9]{4,64}", serial)):
+        return _bot_gtf_json_error("invalid_card_fields")
+
+    fees = _gachthefast_fetch_fees(cfg)
+    fee_row = fees.get(card_key) if isinstance(fees, dict) else None
+    by_value = fee_row.get("by_value") if isinstance(fee_row, dict) else None
+    if not isinstance(by_value, dict) or amount not in by_value:
+        return _bot_gtf_json_error("fee_not_available_for_denomination", 409)
+
+    # Claim request_id before calling GTF. A timeout/crash is never auto-resubmitted.
+    existing = col_bot_card_topups.find_one({"request_id": request_id})
+    if existing:
+        return jsonify({"ok": True, "status": existing.get("status", "unknown"),
+                        "request_id": request_id}), 200
+    fingerprint = hashlib.sha256(
+        (card_key + "|" + code + "|" + serial).encode("utf-8")
+    ).hexdigest()
+    try:
+        encrypted_credentials = encrypt_gachthefast_card_credentials(
+            os.environ["GTF_CARD_ENCRYPTION_KEY"].strip(), code, serial
+        )
+    except (TypeError, ValueError):
+        return _bot_gtf_json_error("card_encryption_key_invalid", 503)
+    record = {
+        "_id": uuid.uuid4().hex[:16], "request_id": request_id,
+        "card_fingerprint": fingerprint,
+        "card_credentials_encrypted": encrypted_credentials,
+        "telco": card_info["telco_param"], "card_key": card_key,
+        "declared_value": amount, "status": "submitting",
+        "created_at": datetime.now(timezone.utc),
+    }
+    try:
+        col_bot_card_topups.insert_one(record)
+    except Exception:
+        existing = col_bot_card_topups.find_one({"request_id": request_id})
+        if existing:
+            return jsonify({"ok": True, "status": existing.get("status", "unknown"),
+                            "request_id": request_id}), 200
+        duplicate = col_bot_card_topups.find_one({"card_fingerprint": fingerprint})
+        if duplicate:
+            return _bot_gtf_json_error("duplicate_card", 409)
+        return _bot_gtf_json_error("request_claim_failed", 503)
+
+    params = {
+        "telco": card_info["telco_param"], "code": code, "serial": serial,
+        "amount": str(amount), "request_id": request_id,
+        "partner_id": cfg.get("gachthefast_partner_id", ""),
+        "sign": gachthefast_sign(cfg, code, serial), "command": "charging",
+    }
+    result = _gachthefast_call_private(cfg, params)
+    submission_state, provider_status = classify_gachthefast_charging_response(result)
+    if submission_state == "unknown":
+        col_bot_card_topups.update_one(
+            {"request_id": request_id, "status": "submitting"},
+            {"$set": {"status": "unknown", "provider_trans_id": (result or {}).get("trans_id"),
+                      "provider_response_status": provider_status,
+                      "updated_at": datetime.now(timezone.utc)}},
+        )
+        return jsonify({"ok": True, "status": "unknown", "request_id": request_id}), 202
+    if submission_state == "failed":
+        col_bot_card_topups.update_one(
+            {"request_id": request_id, "status": "submitting"},
+            {"$set": {"status": "failed", "provider_trans_id": (result or {}).get("trans_id"),
+                      "provider_response_status": provider_status,
+                      "updated_at": datetime.now(timezone.utc)}},
+        )
+        return jsonify({"ok": False, "status": "failed", "provider_status": provider_status,
+                        "request_id": request_id}), 422
+    col_bot_card_topups.update_one(
+        {"request_id": request_id, "status": "submitting"},
+        {"$set": {"status": "submitted", "provider_trans_id": result.get("trans_id"),
+                  "provider_response_status": provider_status,
+                  "updated_at": datetime.now(timezone.utc)}},
+    )
+    return jsonify({"ok": True, "status": "submitted", "provider_status": provider_status,
+                    "request_id": request_id}), 202
+
+
 @app.route("/wallet/charge-card", methods=["POST"])
 @login_required
 @csrf_protect
@@ -1227,20 +1504,93 @@ def _read_gachthefast_callback_data():
     )
 
 
-def _relay_gachthefast_to_bot(data):
-    """Không phải đơn của web -> chuyển tiếp cho bot Discord (gachthefast chỉ cho 1 link callback cố định)."""
-    bot_url = get_config().get("bot_callback_url", "").strip()
-    if not bot_url:
-        return
+def _deliver_gachthefast_bot_callback(event_id):
+    """Deliver one durable callback event; failed sends remain queued for the monitor."""
+    now = datetime.now(timezone.utc)
+    lease_until = now + timedelta(minutes=2)
+    claimed = col_bot_callback_outbox.update_one(
+        {
+            "event_id": event_id,
+            "$or": [
+                {"status": "pending", "next_attempt_at": {"$lte": now}},
+                {"status": "sending", "lease_until": {"$lte": now}},
+            ],
+        },
+        {"$set": {
+            "status": "sending", "last_attempt_at": now,
+            "lease_until": lease_until,
+        }, "$inc": {"attempts": 1}},
+    )
+    if claimed.modified_count != 1:
+        current = col_bot_callback_outbox.find_one({"event_id": event_id}) or {}
+        return current.get("status") == "sent"
+
+    event = col_bot_callback_outbox.find_one({"event_id": event_id}) or {}
+    cfg = get_config()
+    bot_url = str(cfg.get("bot_callback_url", "") or "").strip()
+    relay_token = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
+    if not bot_url or not relay_token:
+        col_bot_callback_outbox.update_one(
+            {"event_id": event_id, "status": "sending"},
+            {"$set": {"status": "pending", "next_attempt_at": now + timedelta(seconds=60),
+                      "lease_until": None, "last_error": "bot_relay_not_configured"}},
+        )
+        return False
+
     try:
         import urllib.request
         req = urllib.request.Request(
-            bot_url, data=json.dumps(data).encode("utf-8"),
-            headers={"Content-Type": "application/json"}, method="POST",
+            bot_url,
+            data=json.dumps(event.get("payload") or {}).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "X-Narri-Relay-Token": relay_token},
+            method="POST",
         )
-        urllib.request.urlopen(req, timeout=8)
-    except Exception as e:
-        print(f"[gachthefast] relay to bot failed: {e}")
+        with urllib.request.urlopen(req, timeout=8) as response:
+            raw = response.read(2000).decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw else {}
+            if not (200 <= response.status < 300) or parsed.get("success") is not True:
+                raise RuntimeError(f"bot_ack_not_confirmed_http_{response.status}")
+        col_bot_callback_outbox.update_one(
+            {"event_id": event_id, "status": "sending"},
+            {"$set": {"status": "sent", "sent_at": datetime.now(timezone.utc),
+                      "lease_until": None, "last_error": None}},
+        )
+        return True
+    except Exception as exc:
+        col_bot_callback_outbox.update_one(
+            {"event_id": event_id, "status": "sending"},
+            {"$set": {"status": "pending", "next_attempt_at": datetime.now(timezone.utc) + timedelta(seconds=60),
+                      "lease_until": None, "last_error": str(exc)[:300]}},
+        )
+        print(f"[gachthefast][bot-outbox] delivery pending for event {event_id[:12]}: {type(exc).__name__}")
+        return False
+
+
+def _relay_gachthefast_to_bot(data):
+    """Persist a minimal callback event before ACK; the monitor retries delivery independently of GTF."""
+    request_id = str(data.get("request_id", "")).strip()
+    if not request_id or not col_bot_card_topups.find_one({"request_id": request_id}):
+        return False
+    try:
+        event_id, payload = build_gachthefast_bot_callback_delivery(data)
+        now = datetime.now(timezone.utc)
+        col_bot_callback_outbox.update_one(
+            {"event_id": event_id},
+            {"$setOnInsert": {
+                "event_id": event_id, "request_id": request_id, "payload": payload,
+                "status": "pending", "attempts": 0, "created_at": now,
+                "next_attempt_at": now,
+            }},
+            upsert=True,
+        )
+        # Once durably stored, the provider callback can be acknowledged even if
+        # Cloud Store is temporarily unavailable; MongoDB-backed monitor retries it.
+        _deliver_gachthefast_bot_callback(event_id)
+        return True
+    except Exception as exc:
+        print(f"[gachthefast][bot-outbox] could not persist callback: {type(exc).__name__}")
+        return False
 
 
 def _on_gachthefast_success(topup, status, credited_amount, target_discount_pct):
@@ -1362,6 +1712,7 @@ def gachthefast_callback():
         # Chính sách khôi phục: đơn đã claim vẫn giữ "processing" (ghi lại lỗi) để
         # callback sau có CÙNG kết quả đã ký tiếp tục xử lý; cộng ví/lịch sử idempotent.
         # Callback có kết quả khác sẽ đưa đơn sang review, không ghi đè.
+        durable_ack = False
         try:
             callback_request_id = str(_read_gachthefast_callback_data().get("request_id", ""))
             record_gachthefast_processing_error(
@@ -1381,16 +1732,60 @@ def gachthefast_callback():
                         "target_discount_pct": current.get("target_discount_pct"),
                     },
                 )
+                current = col_card_topups.find_one({"request_id": callback_request_id})
+            # ACK only after a durable terminal/review record or relay outbox exists.
+            durable_ack = bool(
+                current
+                and (
+                    current.get("status") in {"success", "failed"}
+                    or (
+                        current.get("status") == "review"
+                        and isinstance(current.get("review_delivery"), dict)
+                        and current["review_delivery"].get("event_id")
+                    )
+                )
+            )
+            if not durable_ack and callback_request_id:
+                bot_topup = col_bot_card_topups.find_one({"request_id": callback_request_id})
+                callback_outbox = col_bot_callback_outbox.find_one({"request_id": callback_request_id})
+                durable_ack = bool(
+                    (bot_topup and bot_topup.get("status") == "review")
+                    or callback_outbox
+                )
         except Exception:
             traceback.print_exc()
-        return jsonify({"status": "error"}), 200  # giữ nguyên response provider
+        if durable_ack:
+            return jsonify({"status": "error"}), 200
+        # No durable result exists: ask GTF to retry. Settlement claims and wallet
+        # credits are idempotent, so retrying the same signed callback is safe.
+        return jsonify({"status": "error"}), 503
 
 
 def _gachthefast_callback_impl():
-    """gachthefast gọi ngược route này khi xử lý xong thẻ (không có session -> không qua csrf_protect)."""
+    """Verify Discord-bot callbacks with GTF check without changing Narri web topups."""
     cfg = get_config()
+    callback_data = _read_gachthefast_callback_data()
+    partner_key = cfg.get("gachthefast_secret_key", "")
+    # Only Cloud Store/Discord requests use the extra provider-side check.
+    # Narri website topups keep their established callback path so a check API
+    # schema/availability issue cannot divert existing customer deposits to review.
+    if verify_gachthefast_callback_sign(partner_key, callback_data):
+        request_id = str(callback_data.get("request_id", "")).strip()
+        bot_topup = col_bot_card_topups.find_one({"request_id": request_id}) if request_id else None
+        if bot_topup:
+            checked = _gachthefast_check_transaction(cfg, bot_topup)
+            if not gachthefast_callback_matches_check(callback_data, checked):
+                _mark_gachthefast_callback_review(
+                    callback_data, "provider_check_unavailable_or_mismatch"
+                )
+                return jsonify({"status": "review"}), 200
+            # Use provider-check fields for settlement; retain the original callback
+            # signature because GTF signs code + serial, not money/status.
+            callback_sign = callback_data.get("callback_sign")
+            callback_data = dict(checked)
+            callback_data["callback_sign"] = callback_sign
     body, http_status = handle_gachthefast_callback(
-        _read_gachthefast_callback_data(),
+        callback_data,
         topups=col_card_topups, users=col_users, recharges=col_recharges,
         partner_key=cfg.get("gachthefast_secret_key", ""),
         discounts=cfg.get("gachthefast_discount", {}) or {},
@@ -3625,6 +4020,36 @@ def _stale_gachthefast_settlement_monitor():
                 pending_checked += 1
                 if _deliver_gachthefast_review_outbox(topup["_id"]):
                     delivered += 1
+
+            # Recover review notifications if MongoDB was unavailable between
+            # the review-state update and durable callback outbox creation.
+            unqueued_bot_reviews = col_bot_card_topups.find({
+                "status": "review",
+                "review_relay_queued": {"$ne": True},
+            }).limit(10)
+            for bot_review in unqueued_bot_reviews:
+                queued = _relay_gachthefast_to_bot({
+                    "request_id": bot_review["request_id"],
+                    "status": "review",
+                    "telco": bot_review.get("telco", ""),
+                })
+                if queued:
+                    col_bot_card_topups.update_one(
+                        {"_id": bot_review["_id"], "status": "review"},
+                        {"$set": {"review_relay_queued": True}},
+                    )
+
+            # Independently retry durable Discord callback deliveries. This queue
+            # prevents lost credits when GTF does not retry a callback after HTTP 503.
+            callback_now = datetime.now(timezone.utc)
+            callback_pending = col_bot_callback_outbox.find({
+                "$or": [
+                    {"status": "pending", "next_attempt_at": {"$lte": callback_now}},
+                    {"status": "sending", "lease_until": {"$lte": callback_now}},
+                ],
+            }).limit(10)
+            for callback_event in callback_pending:
+                _deliver_gachthefast_bot_callback(callback_event["event_id"])
 
             print(
                 "[gachthefast][review-monitor] heartbeat "
