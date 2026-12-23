@@ -514,3 +514,25 @@ def decrypt_card_credentials(fernet_key, token):
     if not isinstance(data, dict) or not data.get("code") or not data.get("serial"):
         raise ValueError("invalid_encrypted_card_credentials")
     return {"code": str(data["code"]), "serial": str(data["serial"])}
+
+def build_provider_check_params(partner_key, partner_id, topup, card_credentials):
+    """Build the exact CARD PARTNER API command=check form fields."""
+    if not partner_key or not partner_id or not isinstance(topup, dict) or not isinstance(card_credentials, dict):
+        raise ValueError("missing_provider_check_fields")
+    code = str(card_credentials.get("code", "")).strip()
+    serial = str(card_credentials.get("serial", "")).strip()
+    request_id = str(topup.get("request_id", "")).strip()
+    telco = str(topup.get("telco", "")).strip()
+    amount = parse_strict_int(topup.get("declared_value"))
+    if not code or not serial or not request_id or not telco or amount is None or amount <= 0:
+        raise ValueError("invalid_provider_check_fields")
+    return {
+        "telco": telco,
+        "code": code,
+        "serial": serial,
+        "amount": str(amount),
+        "request_id": request_id,
+        "partner_id": str(partner_id).strip(),
+        "sign": expected_callback_sign(partner_key, code, serial),
+        "command": "check",
+    }
