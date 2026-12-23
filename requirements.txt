@@ -4,3 +4,4 @@ dnspython
 waitress
 pyotp
 qrcode[pil]
+cryptography>=42.0.0\n
