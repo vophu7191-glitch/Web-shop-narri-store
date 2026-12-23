@@ -33,6 +33,8 @@ from gachthefast_logic import (
     verify_callback_sign as verify_gachthefast_callback_sign,
     callback_matches_provider_check as gachthefast_callback_matches_check,
     build_bot_callback_delivery as build_gachthefast_bot_callback_delivery,
+    encrypt_card_credentials as encrypt_gachthefast_card_credentials,
+    decrypt_card_credentials as decrypt_gachthefast_card_credentials,
 )
 
 # 2FA (TOTP) + QR code — optional but recommended
@@ -1236,18 +1238,32 @@ def bot_gachthefast_fees():
     return jsonify({"ok": True, "fees": result})
 
 
-def _gachthefast_check_transaction(cfg, request_id):
-    """Fetch the authoritative provider-side result for one existing request_id."""
-    import urllib.parse
+def _gachthefast_check_transaction(cfg, topup):
+    """Check one Discord card using the exact CARD PARTNER API contract."""
     partner_id = str(cfg.get("gachthefast_partner_id", "") or "").strip()
     partner_key = str(cfg.get("gachthefast_secret_key", "") or "")
-    request_id = str(request_id or "").strip()
-    if not partner_id or not partner_key or not request_id:
+    request_id = str((topup or {}).get("request_id", "") or "").strip()
+    encryption_key = os.environ.get("GTF_CARD_ENCRYPTION_KEY", "").strip()
+    if not partner_id or not partner_key or not request_id or not encryption_key:
         return None
-    command = "check"
-    sign = hashlib.md5((partner_key + command + partner_id + request_id).encode("utf-8")).hexdigest()
+    try:
+        card = decrypt_gachthefast_card_credentials(
+            encryption_key, topup.get("card_credentials_encrypted")
+        )
+        amount = int(topup.get("declared_value"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    code, serial = card["code"], card["serial"]
+    sign = hashlib.md5((partner_key + code + serial).encode("utf-8")).hexdigest()
     return _gachthefast_call_private(cfg, {
-        "command": command, "partner_id": partner_id, "request_id": request_id, "sign": sign,
+        "telco": str(topup.get("telco", "")),
+        "code": code,
+        "serial": serial,
+        "amount": str(amount),
+        "request_id": request_id,
+        "partner_id": partner_id,
+        "sign": sign,
+        "command": "check",
     })
 
 
@@ -1335,6 +1351,10 @@ def bot_gachthefast_charge():
     cfg = get_config()
     if not cfg.get("gachthefast_enabled") or not cfg.get("gachthefast_partner_id"):
         return _bot_gtf_json_error("provider_disabled", 503)
+    # Bot card credentials must never be stored in plaintext. Fail closed until
+    # the Fernet key is configured on the Narri Store Render service.
+    if not os.environ.get("GTF_CARD_ENCRYPTION_KEY", "").strip():
+        return _bot_gtf_json_error("card_encryption_not_configured", 503)
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return _bot_gtf_json_error("invalid_payload")
@@ -1373,6 +1393,9 @@ def bot_gachthefast_charge():
     record = {
         "_id": uuid.uuid4().hex[:16], "request_id": request_id,
         "card_fingerprint": fingerprint,
+        "card_credentials_encrypted": encrypt_gachthefast_card_credentials(
+            os.environ["GTF_CARD_ENCRYPTION_KEY"].strip(), code, serial
+        ),
         "telco": card_info["telco_param"], "card_key": card_key,
         "declared_value": amount, "status": "submitting",
         "created_at": datetime.now(timezone.utc),
@@ -1750,7 +1773,7 @@ def _gachthefast_callback_impl():
         request_id = str(callback_data.get("request_id", "")).strip()
         bot_topup = col_bot_card_topups.find_one({"request_id": request_id}) if request_id else None
         if bot_topup:
-            checked = _gachthefast_check_transaction(cfg, request_id)
+            checked = _gachthefast_check_transaction(cfg, bot_topup)
             if not gachthefast_callback_matches_check(callback_data, checked):
                 _mark_gachthefast_callback_review(
                     callback_data, "provider_check_unavailable_or_mismatch"
