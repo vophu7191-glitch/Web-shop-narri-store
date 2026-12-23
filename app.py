@@ -1710,7 +1710,9 @@ def gachthefast_callback():
                 )
         except Exception:
             traceback.print_exc()
-        return jsonify({"status": "error"}), 200  # giữ nguyên response provider
+        # Do not ACK a callback whose processing/persistence failed. GTF must retry;
+        # settlement claims and wallet credits are idempotent, so retrying is safe.
+        return jsonify({"status": "error"}), 503
 
 
 def _gachthefast_callback_impl():
