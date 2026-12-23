@@ -24,5 +24,7 @@ jobs:
           python-version: "3.12"
       - name: Compile application and callback logic
         run: python -m py_compile app.py gachthefast_logic.py
+      - name: Install application dependencies
+        run: python -m pip install -r requirements.txt
       - name: Run GachTheFast unit tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
