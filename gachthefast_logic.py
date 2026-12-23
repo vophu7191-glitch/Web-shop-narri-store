@@ -133,15 +133,12 @@ def build_bot_callback_delivery(data):
 
 
 def callback_matches_provider_check(callback, checked):
-    """Require the provider's authenticated check result to match callback settlement fields."""
+    """Match callback settlement fields against the provider's authenticated check response."""
     if not isinstance(callback, dict) or not isinstance(checked, dict):
         return False
-    if str(callback.get("request_id", "")).strip() != str(checked.get("request_id", "")).strip():
-        return False
-    if str(callback.get("code", "")) != str(checked.get("code", "")):
-        return False
-    if str(callback.get("serial", "")) != str(checked.get("serial", "")):
-        return False
+    for field in ("request_id", "code", "serial"):
+        if str(callback.get(field, "")).strip() != str(checked.get(field, "")).strip():
+            return False
     if str(callback.get("telco", "")).strip().lower() != str(checked.get("telco", "")).strip().lower():
         return False
     if str(callback.get("status", "")).strip() != str(checked.get("status", "")).strip():
@@ -149,6 +146,12 @@ def callback_matches_provider_check(callback, checked):
     for field in ("value", "amount"):
         left = parse_strict_int(callback.get(field))
         right = parse_strict_int(checked.get(field))
+        if left is None or right is None or left != right:
+            return False
+    # The collection exposes declared_value separately from the actual card value.
+    if callback.get("declared_value") is not None or checked.get("declared_value") is not None:
+        left = parse_strict_int(callback.get("declared_value"))
+        right = parse_strict_int(checked.get("declared_value"))
         if left is None or right is None or left != right:
             return False
     return True
@@ -484,3 +487,30 @@ def classify_charging_response(response):
     if status in CHARGING_FAILED_STATUSES:
         return "failed", status
     return "unknown", status
+
+
+def encrypt_card_credentials(fernet_key, code, serial):
+    """Encrypt card credentials as one authenticated Fernet token for database storage."""
+    from cryptography.fernet import Fernet
+    if not fernet_key:
+        raise ValueError("missing_card_encryption_key")
+    payload = json.dumps(
+        {"code": str(code), "serial": str(serial)},
+        separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")
+    return Fernet(fernet_key).encrypt(payload).decode("ascii")
+
+
+def decrypt_card_credentials(fernet_key, token):
+    """Decrypt a stored card credential token; malformed keys/tokens fail closed."""
+    from cryptography.fernet import Fernet, InvalidToken
+    if not fernet_key or not token:
+        raise ValueError("missing_encrypted_card_credentials")
+    try:
+        payload = Fernet(fernet_key).decrypt(str(token).encode("ascii"))
+        data = json.loads(payload.decode("utf-8"))
+    except (ValueError, TypeError, UnicodeError, InvalidToken, json.JSONDecodeError):
+        raise ValueError("invalid_encrypted_card_credentials") from None
+    if not isinstance(data, dict) or not data.get("code") or not data.get("serial"):
+        raise ValueError("invalid_encrypted_card_credentials")
+    return {"code": str(data["code"]), "serial": str(data["serial"])}
