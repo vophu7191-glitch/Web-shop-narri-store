@@ -35,6 +35,7 @@ from gachthefast_logic import (
     build_bot_callback_delivery as build_gachthefast_bot_callback_delivery,
     encrypt_card_credentials as encrypt_gachthefast_card_credentials,
     decrypt_card_credentials as decrypt_gachthefast_card_credentials,
+    build_provider_check_params as build_gachthefast_provider_check_params,
 )
 
 # 2FA (TOTP) + QR code — optional but recommended
@@ -1253,18 +1254,13 @@ def _gachthefast_check_transaction(cfg, topup):
         amount = int(topup.get("declared_value"))
     except (TypeError, ValueError, OverflowError):
         return None
-    code, serial = card["code"], card["serial"]
-    sign = hashlib.md5((partner_key + code + serial).encode("utf-8")).hexdigest()
-    return _gachthefast_call_private(cfg, {
-        "telco": str(topup.get("telco", "")),
-        "code": code,
-        "serial": serial,
-        "amount": str(amount),
-        "request_id": request_id,
-        "partner_id": partner_id,
-        "sign": sign,
-        "command": "check",
-    })
+    try:
+        params = build_gachthefast_provider_check_params(
+            partner_key, partner_id, topup, card
+        )
+    except (TypeError, ValueError):
+        return None
+    return _gachthefast_call_private(cfg, params)
 
 
 def _mark_gachthefast_callback_review(data, reason):
@@ -1390,12 +1386,16 @@ def bot_gachthefast_charge():
     fingerprint = hashlib.sha256(
         (card_key + "|" + code + "|" + serial).encode("utf-8")
     ).hexdigest()
+    try:
+        encrypted_credentials = encrypt_gachthefast_card_credentials(
+            os.environ["GTF_CARD_ENCRYPTION_KEY"].strip(), code, serial
+        )
+    except (TypeError, ValueError):
+        return _bot_gtf_json_error("card_encryption_key_invalid", 503)
     record = {
         "_id": uuid.uuid4().hex[:16], "request_id": request_id,
         "card_fingerprint": fingerprint,
-        "card_credentials_encrypted": encrypt_gachthefast_card_credentials(
-            os.environ["GTF_CARD_ENCRYPTION_KEY"].strip(), code, serial
-        ),
+        "card_credentials_encrypted": encrypted_credentials,
         "telco": card_info["telco_param"], "card_key": card_key,
         "declared_value": amount, "status": "submitting",
         "created_at": datetime.now(timezone.utc),
