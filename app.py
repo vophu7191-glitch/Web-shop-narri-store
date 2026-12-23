@@ -1739,21 +1739,27 @@ def gachthefast_callback():
 
 
 def _gachthefast_callback_impl():
-    """Verify callback against GTF's authenticated check API before any wallet credit or relay."""
+    """Verify Discord-bot callbacks with GTF check without changing Narri web topups."""
     cfg = get_config()
     callback_data = _read_gachthefast_callback_data()
     partner_key = cfg.get("gachthefast_secret_key", "")
-    # Invalid callback signatures are rejected by the normal handler without making
-    # an authenticated provider request.
+    # Only Cloud Store/Discord requests use the extra provider-side check.
+    # Narri website topups keep their established callback path so a check API
+    # schema/availability issue cannot divert existing customer deposits to review.
     if verify_gachthefast_callback_sign(partner_key, callback_data):
-        checked = _gachthefast_check_transaction(cfg, callback_data.get("request_id"))
-        if not gachthefast_callback_matches_check(callback_data, checked):
-            _mark_gachthefast_callback_review(callback_data, "provider_check_unavailable_or_mismatch")
-            return jsonify({"status": "review"}), 200
-        # Use provider-check fields for settlement; retain callback_sign only because
-        # GTF's documented callback signature covers code + serial, not money/status.
-        callback_data = dict(checked)
-        callback_data["callback_sign"] = _read_gachthefast_callback_data().get("callback_sign")
+        request_id = str(callback_data.get("request_id", "")).strip()
+        bot_topup = col_bot_card_topups.find_one({"request_id": request_id}) if request_id else None
+        if bot_topup:
+            checked = _gachthefast_check_transaction(cfg, request_id)
+            if not gachthefast_callback_matches_check(callback_data, checked):
+                _mark_gachthefast_callback_review(
+                    callback_data, "provider_check_unavailable_or_mismatch"
+                )
+                return jsonify({"status": "review"}), 200
+            # Use provider-check fields for settlement; retain callback_sign only because
+            # GTF's callback signature covers code + serial, not money/status.
+            callback_data = dict(checked)
+            callback_data["callback_sign"] = callback_data.get("callback_sign") or ""
     body, http_status = handle_gachthefast_callback(
         callback_data,
         topups=col_card_topups, users=col_users, recharges=col_recharges,
