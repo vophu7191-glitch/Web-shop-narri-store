@@ -1511,7 +1511,20 @@ def charge_card():
     telco = card_info["telco_param"]  # giữ nguyên hoa/thường theo catalog, KHÔNG .upper()
 
     request_id = uuid.uuid4().hex[:16]
+    topup_id = uuid.uuid4().hex[:12]
     sign = gachthefast_sign(cfg, code, serial)
+
+    # Persist the request before contacting GTF so a fast callback can always
+    # resolve its request_id. If the database claim fails, do not submit a card.
+    col_card_topups.insert_one({
+        "_id": topup_id,
+        "user_id": u["_id"], "username": u["username"],
+        "telco": telco, "code": code, "serial": serial,
+        "declared_value": amount, "value": None, "credited_amount": None,
+        "request_id": request_id, "trans_id": None,
+        "status": "pending", "submission_state": "submitting",
+        "created_at": datetime.now(timezone.utc),
+    })
 
     params = {
         "telco": telco, "code": code, "serial": serial, "amount": str(amount),
@@ -1519,21 +1532,31 @@ def charge_card():
         "sign": sign, "command": "charging",
     }
     result = _gachthefast_call(cfg, params)
+    submission_state, provider_status = classify_gachthefast_charging_response(result)
 
-    col_card_topups.insert_one({
-        "_id": uuid.uuid4().hex[:12],
-        "user_id": u["_id"], "username": u["username"],
-        "telco": telco, "code": code, "serial": serial,
-        "declared_value": amount, "value": None, "credited_amount": None,
-        "request_id": request_id, "trans_id": (result or {}).get("trans_id"),
-        "status": "pending", "created_at": datetime.now(timezone.utc),
-    })
+    # Only update a row that is still pending. A callback may have settled it
+    # while the charging request was in flight; never overwrite that result.
+    update_fields = {
+        "submission_state": submission_state,
+        "provider_response_status": provider_status,
+        "updated_at": datetime.now(timezone.utc),
+    }
+    if isinstance(result, dict) and result.get("trans_id"):
+        update_fields["trans_id"] = result.get("trans_id")
+    if submission_state == "failed":
+        update_fields["status"] = "failed"
+    col_card_topups.update_one(
+        {"_id": topup_id, "status": "pending"},
+        {"$set": update_fields},
+    )
     log_activity(u["_id"], u["username"], f"Gửi thẻ cào {card_info['label']} mệnh giá {amount:,}đ")
 
-    if result is None:
-        flash("Không kết nối được tới gachthefast, vui lòng thử lại sau.", "error")
+    if submission_state == "unknown":
+        flash("Chưa xác định được phản hồi từ nhà cung cấp. Hệ thống sẽ chờ callback; vui lòng không gửi lại thẻ.", "warning")
+    elif submission_state == "failed":
+        flash("Nhà cung cấp từ chối yêu cầu nạp thẻ. Vui lòng kiểm tra trạng thái trước khi thử lại.", "error")
     else:
-        flash("Đã gửi thẻ, hệ thống đang xử lý — kết quả sẽ tự động cộng vào ví trong giây lát.", "success")
+        flash("Đã gửi thẻ, hệ thống đang xử lý — kết quả sẽ tự động cập nhật vào ví.", "success")
     return redirect(url_for("wallet"))
 
 
