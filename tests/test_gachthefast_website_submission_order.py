@@ -78,6 +78,8 @@ class WebsiteCardSubmissionOrderingTests(unittest.TestCase):
             "col_card_topups": topups,
             "datetime": datetime,
             "timezone": timezone,
+            "os": SimpleNamespace(environ={"GTF_CARD_ENCRYPTION_KEY": "test-key"}),
+            "encrypt_gachthefast_card_credentials": lambda key, code, serial: "encrypted-test-token",
             "_gachthefast_call": provider_call,
             "classify_gachthefast_charging_response": lambda result: (
                 ("unknown", None) if result is None else
@@ -99,12 +101,17 @@ class WebsiteCardSubmissionOrderingTests(unittest.TestCase):
         self.assertEqual(events, ["provider"])
         self.assertEqual(topups.calls, ["insert", "update"])
         self.assertEqual(topups.document["status"], "pending")
+        self.assertNotIn("code", topups.document)
+        self.assertNotIn("serial", topups.document)
+        self.assertEqual(topups.document["card_credentials_encrypted"], "encrypted-test-token")
         self.assertEqual(topups.document["trans_id"], "tx1")
         self.assertEqual(topups.document["submission_state"], "submitted")
 
     def test_unknown_provider_result_keeps_callback_matchable_pending_record(self):
         topups, _, flashes = self._run_route(None)
         self.assertEqual(topups.document["status"], "pending")
+        self.assertNotIn("code", topups.document)
+        self.assertNotIn("serial", topups.document)
         self.assertEqual(topups.document["submission_state"], "unknown")
         self.assertIn("không gửi lại thẻ", flashes[0][0])
 
