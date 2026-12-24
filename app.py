@@ -1159,6 +1159,7 @@ def _gachthefast_fetch_fees(cfg):
 
 
 def _gachthefast_call(cfg, params):
+    """Call GachTheFast without logging card fields or provider response bodies."""
     import urllib.request, urllib.parse, urllib.error
     domain = (cfg.get("gachthefast_domain", "") or "gachthefast.com").strip()
     domain = domain.replace("http://", "https://")
@@ -1176,16 +1177,19 @@ def _gachthefast_call(cfg, params):
         with urllib.request.urlopen(req, timeout=15) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             try:
-                return json.loads(raw)
+                parsed = json.loads(raw)
             except ValueError:
-                print(f"[gachthefast] non-JSON response (status {resp.status}): {raw[:300]}")
+                # Provider error pages can echo submitted card data. Log metadata only.
+                print(f"[gachthefast] non-JSON response: http={getattr(resp, 'status', 'unknown')}")
                 return None
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        print(f"[gachthefast] HTTP {e.code}: {body[:300]}")
+        return parsed if isinstance(parsed, dict) else None
+    except urllib.error.HTTPError as exc:
+        # Never read/log the response body: it may contain card credentials.
+        print(f"[gachthefast] HTTP error: http={exc.code}")
         return None
-    except Exception as e:
-        print(f"[gachthefast] call err: {e}")
+    except Exception as exc:
+        # Exception messages can contain URLs, request payloads, or provider data.
+        print(f"[gachthefast] call failed: type={type(exc).__name__}")
         return None
 
 
