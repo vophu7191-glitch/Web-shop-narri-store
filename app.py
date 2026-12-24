@@ -1158,6 +1158,18 @@ def _gachthefast_fetch_fees(cfg):
     return fees
 
 
+
+def _gachthefast_fee_available(cfg, card_key, amount):
+    """Fail closed unless getfee explicitly lists this card denomination."""
+    fees = _gachthefast_fetch_fees(cfg)
+    if not isinstance(fees, dict):
+        return False, "fee_table_unavailable"
+    fee_row = fees.get(card_key)
+    by_value = fee_row.get("by_value") if isinstance(fee_row, dict) else None
+    if not isinstance(by_value, dict) or amount not in by_value:
+        return False, "fee_not_available_for_denomination"
+    return True, None
+
 def _gachthefast_call(cfg, params):
     """Call GachTheFast without logging card fields or provider response bodies."""
     import urllib.request, urllib.parse, urllib.error
@@ -1388,11 +1400,10 @@ def bot_gachthefast_charge():
             and re.fullmatch(r"[A-Za-z0-9]{4,64}", serial)):
         return _bot_gtf_json_error("invalid_card_fields")
 
-    fees = _gachthefast_fetch_fees(cfg)
-    fee_row = fees.get(card_key) if isinstance(fees, dict) else None
-    by_value = fee_row.get("by_value") if isinstance(fee_row, dict) else None
-    if not isinstance(by_value, dict) or amount not in by_value:
-        return _bot_gtf_json_error("fee_not_available_for_denomination", 409)
+    fee_available, fee_error = _gachthefast_fee_available(cfg, card_key, amount)
+    if not fee_available:
+        status_code = 503 if fee_error == "fee_table_unavailable" else 409
+        return _bot_gtf_json_error(fee_error, status_code)
 
     # Claim request_id before calling GTF. A timeout/crash is never auto-resubmitted.
     existing = col_bot_card_topups.find_one({"request_id": request_id})
@@ -1482,9 +1493,21 @@ def charge_card():
         amount = 0
 
     card_info = GACHTHEFAST_CARD_CATALOG.get(card_key)
-    if not card_info or not code or not serial or amount <= 0:
-        flash("Vui lòng nhập đầy đủ và đúng thông tin thẻ.", "error")
+    if (not card_info or not card_info.get("confirmed")
+            or not re.fullmatch(r"[A-Za-z0-9]{6,64}", code)
+            or not re.fullmatch(r"[A-Za-z0-9]{4,64}", serial)
+            or not 1000 <= amount <= 10000000):
+        flash("Thông tin thẻ hoặc mệnh giá không hợp lệ.", "error")
         return redirect(url_for("wallet"))
+
+    fee_available, fee_error = _gachthefast_fee_available(cfg, card_key, amount)
+    if not fee_available:
+        if fee_error == "fee_table_unavailable":
+            flash("Chưa lấy được bảng phí từ nhà cung cấp. Thẻ chưa được gửi; vui lòng thử lại sau.", "error")
+        else:
+            flash("Mệnh giá thẻ này hiện không có trong bảng phí nhà cung cấp. Thẻ chưa được gửi.", "error")
+        return redirect(url_for("wallet"))
+
     telco = card_info["telco_param"]  # giữ nguyên hoa/thường theo catalog, KHÔNG .upper()
 
     request_id = uuid.uuid4().hex[:16]
