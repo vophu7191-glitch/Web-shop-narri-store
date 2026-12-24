@@ -257,6 +257,8 @@ class ReviewOutboxMonitorTests(unittest.TestCase):
 
         class Collection:
             def find(self, query):
+                if query.get("status") == "success":
+                    return MonitorCursor([])
                 if "$or" in query:
                     return MonitorCursor(rows)
                 return MonitorCursor([])
