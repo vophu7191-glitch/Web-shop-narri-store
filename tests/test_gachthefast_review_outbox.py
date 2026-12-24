@@ -238,6 +238,7 @@ def load_review_monitor():
         "print": lambda *args, **kwargs: None,
         "_on_gachthefast_review": lambda *args, **kwargs: None,
         "_deliver_gachthefast_review_outbox": lambda topup_id: None,
+        "_deliver_gachthefast_success_outbox": lambda topup_id: None,
     }
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(source_path), "exec"), namespace)
     return namespace
@@ -257,6 +258,8 @@ class ReviewOutboxMonitorTests(unittest.TestCase):
 
         class Collection:
             def find(self, query):
+                if query.get("status") == "success":
+                    return MonitorCursor([])
                 if "$or" in query:
                     return MonitorCursor(rows)
                 return MonitorCursor([])
@@ -269,6 +272,24 @@ class ReviewOutboxMonitorTests(unittest.TestCase):
         self.run_one_monitor_pass(namespace)
 
         self.assertEqual(delivered, ["pending-1", "expired-lease-1"])
+
+    def test_monitor_retries_pending_success_outbox_rows(self):
+        success = {"_id": "success-1", "status": "success"}
+
+        class Collection:
+            def find(self, query):
+                if query.get("status") == "success":
+                    return MonitorCursor([success])
+                return MonitorCursor([])
+
+        namespace = load_review_monitor()
+        namespace["col_card_topups"] = Collection()
+        delivered = []
+        namespace["_deliver_gachthefast_success_outbox"] = delivered.append
+
+        self.run_one_monitor_pass(namespace)
+
+        self.assertEqual(delivered, ["success-1"])
 
     def test_monitor_rebuilds_missing_outbox_for_review_rows(self):
         review = {"_id": "review-1", "status": "review", "review_reason": "manual"}

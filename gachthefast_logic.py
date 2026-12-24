@@ -190,7 +190,8 @@ def _noop(*_args, **_kwargs):
 
 
 def handle_callback(data, *, topups, users, recharges, partner_key, discounts, now,
-                    new_id, relay=None, on_success=None, on_failed=None, on_review=None):
+                    new_id, relay=None, on_success=None, on_failed=None, on_review=None,
+                    success_context=None):
     """Process one GachTheFast callback. Returns (json_body, http_status)."""
     on_success = on_success or _noop
     on_failed = on_failed or _noop
@@ -309,6 +310,9 @@ def handle_callback(data, *, topups, users, recharges, partner_key, discounts, n
                 return {"status": "settlement_in_progress"}, 200
             return {"status": "already_processed"}, 200
 
+        # Read the referral relationship before wallet credit so a transient
+        # lookup failure cannot leave a credited wallet without a final outbox.
+        referred_user = users.find_one({"_id": topup["user_id"]}) or {}
         topup_key = str(topup_id)
         _credited_now, credit_confirmed = credit_user_once(
             users, topup["user_id"], topup_key, credited_amount
@@ -343,11 +347,43 @@ def handle_callback(data, *, topups, users, recharges, partner_key, discounts, n
             }},
             upsert=True,
         )
+        # Persist all post-settlement side effects in the same atomic transition
+        # that marks the top-up successful. A crash after this point is recoverable
+        # from success_delivery without replaying wallet credit.
+        context = success_context if isinstance(success_context, dict) else {}
+        try:
+            referral_percent = float(context.get("referral_percent", 0) or 0)
+        except (TypeError, ValueError):
+            referral_percent = 0.0
+        if not 0 <= referral_percent <= 100:
+            referral_percent = 0.0
+        success_event_id = f"narri-gachthefast-success:{topup_key}"[:128]
+        success_payload = {
+            "event_id": success_event_id,
+            "topup_id": topup_key,
+            "user_id": topup["user_id"],
+            "username": topup.get("username", ""),
+            "telco": topup.get("telco", ""),
+            "status": str(status),
+            "face_value": face_value,
+            "gachthefast_amount": gtf_amount,
+            "credited_amount": credited_amount,
+            "target_discount_pct": target_discount_pct,
+            "shop_margin": shop_margin,
+            "trans_id": trans_id,
+            "referral_on_recharge": bool(context.get("referral_on_recharge", False)),
+            "referral_percent": referral_percent,
+            "referrer_id": referred_user.get("referred_by"),
+        }
         final = set_if_settling({
             "status": "success", "value": face_value, "face_value": face_value,
             "credited_amount": credited_amount, "gachthefast_amount": gtf_amount,
             "gachthefast_status": status, "target_discount_pct": target_discount_pct,
             "shop_margin": shop_margin, "trans_id": trans_id,
+            "success_delivery": {
+                "event_id": success_event_id, "status": "pending",
+                "payload": success_payload, "attempts": 0, "created_at": now(),
+            },
         })
         # Exactly one callback performs the processing -> success transition.
         if final.modified_count == 1:
