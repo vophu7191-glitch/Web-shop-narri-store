@@ -1580,6 +1580,14 @@ def _read_gachthefast_callback_data():
     )
 
 
+def _gachthefast_bot_callback_target(cfg):
+    """Prefer the Render-managed callback URL; retain the admin setting as fallback."""
+    configured = str(os.environ.get("NARRI_BOT_CALLBACK_URL", "") or "").strip()
+    if configured:
+        return configured
+    return str((cfg or {}).get("bot_callback_url", "") or "").strip()
+
+
 def _deliver_gachthefast_bot_callback(event_id):
     """Deliver one durable callback event; failed sends remain queued for the monitor."""
     now = datetime.now(timezone.utc)
@@ -1603,7 +1611,7 @@ def _deliver_gachthefast_bot_callback(event_id):
 
     event = col_bot_callback_outbox.find_one({"event_id": event_id}) or {}
     cfg = get_config()
-    bot_url = str(cfg.get("bot_callback_url", "") or "").strip()
+    bot_url = _gachthefast_bot_callback_target(cfg)
     relay_token = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
     if not bot_url or not relay_token:
         col_bot_callback_outbox.update_one(
