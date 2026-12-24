@@ -310,6 +310,9 @@ def handle_callback(data, *, topups, users, recharges, partner_key, discounts, n
                 return {"status": "settlement_in_progress"}, 200
             return {"status": "already_processed"}, 200
 
+        # Read the referral relationship before wallet credit so a transient
+        # lookup failure cannot leave a credited wallet without a final outbox.
+        referred_user = users.find_one({"_id": topup["user_id"]}) or {}
         topup_key = str(topup_id)
         _credited_now, credit_confirmed = credit_user_once(
             users, topup["user_id"], topup_key, credited_amount
@@ -354,7 +357,6 @@ def handle_callback(data, *, topups, users, recharges, partner_key, discounts, n
             referral_percent = 0.0
         if not 0 <= referral_percent <= 100:
             referral_percent = 0.0
-        referred_user = users.find_one({"_id": topup["user_id"]}) or {}
         success_event_id = f"narri-gachthefast-success:{topup_key}"[:128]
         success_payload = {
             "event_id": success_event_id,
