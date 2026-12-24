@@ -1126,21 +1126,33 @@ def _gachthefast_fetch_fees(cfg):
     if not domain.startswith("http"):
         domain = "https://" + domain
     url = f"{domain}/chargingws/v2/getfee?" + urllib.parse.urlencode({"partner_id": partner_id})
+    http_status = None
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
             "Accept": "application/json",
         })
         with urllib.request.urlopen(req, timeout=6) as resp:
+            http_status = getattr(resp, "status", None)
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
-        print(f"[gachthefast] getfee lỗi: {exc}")
+        # Keep diagnostics useful without logging partner credentials or response bodies.
+        code = getattr(exc, "code", None)
+        print(f"[gachthefast] getfee request failed: http={code or http_status or 'unknown'} type={type(exc).__name__}")
         return None
     fees = parse_gachthefast_getfee(
         data, {info["telco_param"]: key for key, info in GACHTHEFAST_CARD_CATALOG.items()}
     )
     if not fees:
-        print("[gachthefast] getfee không có dữ liệu phí hợp lệ")
+        # Log response structure only; never log partner_id, secret keys, or provider payload values.
+        if isinstance(data, dict):
+            shape = {
+                str(k)[:40]: (f"list[{len(v)}]" if isinstance(v, list) else type(v).__name__)
+                for k, v in list(data.items())[:20]
+            }
+        else:
+            shape = type(data).__name__
+        print(f"[gachthefast] getfee rejected: http={http_status or 'unknown'} shape={shape}")
         return None
     _GTF_FEE_CACHE.update(at=now, partner_id=partner_id, fees=fees)
     return fees
