@@ -1582,8 +1582,10 @@ def _read_gachthefast_callback_data():
 
 def _gachthefast_bot_callback_target(cfg):
     """Prefer the Render-managed callback URL; retain the admin setting as fallback."""
-    configured = os.environ.get("NARRI_BOT_CALLBACK_URL", "")
-    return str(configured or (cfg or {}).get("bot_callback_url", "") or "").strip()
+    configured = str(os.environ.get("NARRI_BOT_CALLBACK_URL", "") or "").strip()
+    if configured:
+        return configured
+    return str((cfg or {}).get("bot_callback_url", "") or "").strip()
 
 
 def _deliver_gachthefast_bot_callback(event_id):
