@@ -240,6 +240,14 @@ def load_review_monitor():
         "_deliver_gachthefast_review_outbox": lambda topup_id: None,
         "_deliver_gachthefast_success_outbox": lambda topup_id: None,
     }
+    empty = SimpleNamespace(find=lambda query: MonitorCursor([]))
+    namespace.update({
+        "col_card_topups": empty,
+        "col_bot_card_topups": empty,
+        "col_bot_callback_outbox": empty,
+        "_relay_gachthefast_to_bot": lambda payload: False,
+        "_deliver_gachthefast_bot_callback": lambda event_id: False,
+    })
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(source_path), "exec"), namespace)
     return namespace
 
@@ -252,6 +260,58 @@ class ReviewOutboxMonitorTests(unittest.TestCase):
     def run_one_monitor_pass(self, namespace):
         with self.assertRaises(StopMonitor):
             namespace["_stale_gachthefast_settlement_monitor"]()
+
+    def test_monitor_stale_settlement_query_uses_five_minute_cutoff_and_no_outbox(self):
+        queries = []
+        class Collection:
+            def find(self, query):
+                queries.append(query)
+                return MonitorCursor([])
+        namespace = load_review_monitor()
+        namespace["col_card_topups"] = Collection()
+        before = datetime.now(timezone.utc) - timedelta(minutes=5)
+        self.run_one_monitor_pass(namespace)
+        after = datetime.now(timezone.utc) - timedelta(minutes=5)
+        stale_query = queries[0]
+        self.assertEqual(stale_query["status"], "settling")
+        self.assertEqual(stale_query["review_delivery"], {"$exists": False})
+        cutoff = stale_query["settling_started_at"]["$lte"]
+        self.assertLessEqual(before, cutoff)
+        self.assertLessEqual(cutoff, after)
+
+    def test_monitor_flags_stale_settlement_without_changing_wallet(self):
+        old = datetime.now(timezone.utc) - timedelta(minutes=10)
+        stale = {"_id": "stale-1", "status": "settling", "settling_started_at": old,
+                 "face_value": 100000, "credited_amount": 77000}
+        calls = []
+        class Collection:
+            def find(self, query):
+                if query.get("status") == "settling":
+                    return MonitorCursor([stale])
+                return MonitorCursor([])
+        namespace = load_review_monitor()
+        namespace["col_card_topups"] = Collection()
+        namespace["_on_gachthefast_review"] = lambda *args: calls.append(args)
+        self.run_one_monitor_pass(namespace)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], "settlement_stale_manual_reconciliation")
+        self.assertEqual(calls[0][2]["credited_amount"], 77000)
+        self.assertEqual(stale["status"], "settling")
+        self.assertNotIn("wallet", namespace)
+
+    def test_monitor_queries_only_pending_or_expired_review_leases(self):
+        queries = []
+        class Collection:
+            def find(self, query):
+                queries.append(query)
+                return MonitorCursor([])
+        namespace = load_review_monitor()
+        namespace["col_card_topups"] = Collection()
+        self.run_one_monitor_pass(namespace)
+        pending = next(q for q in queries if q.get("$or") and
+                       q["$or"][0].get("review_delivery.status") == "pending")
+        self.assertEqual(pending["$or"][1]["review_delivery.status"], "sending")
+        self.assertIn("$lte", pending["$or"][1]["review_delivery.lease_until"])
 
     def test_monitor_retries_pending_and_expired_lease_events(self):
         rows = [{"_id": "pending-1"}, {"_id": "expired-lease-1"}]
