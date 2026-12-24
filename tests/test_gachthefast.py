@@ -213,7 +213,7 @@ class CallbackHarness:
         data.update(overrides)
         return data
 
-    def call(self, data):
+    def call(self, data, success_context=None):
         return handle_callback(
             data, topups=self.topups, users=self.users, recharges=self.recharges,
             partner_key=PARTNER_KEY, discounts=self.discounts,
@@ -222,6 +222,7 @@ class CallbackHarness:
             on_success=lambda *args: self.successes.append(args),
             on_failed=lambda *args: self.failures.append(args),
             on_review=lambda *args: self.reviews.append(args),
+            success_context=success_context,
         )
 
     @property
@@ -443,6 +444,32 @@ class CallbackFlowTests(unittest.TestCase):
 
 
 class DuplicateCallbackTests(unittest.TestCase):
+    def test_success_transition_persists_outbox_and_referral_config_snapshot(self):
+        h = CallbackHarness()
+        h.users.docs[0]["referred_by"] = "referrer-1"
+        self.assertEqual(
+            h.call(h.payload(), {
+                "referral_on_recharge": True,
+                "referral_percent": 5,
+            })[0],
+            {"status": "ok"},
+        )
+        delivery = h.topup["success_delivery"]
+        self.assertEqual(delivery["status"], "pending")
+        self.assertEqual(delivery["event_id"], "narri-gachthefast-success:topup-1")
+        self.assertEqual(delivery["payload"]["referrer_id"], "referrer-1")
+        self.assertEqual(delivery["payload"]["referral_percent"], 5)
+        self.assertTrue(delivery["payload"]["referral_on_recharge"])
+        self.assertEqual(delivery["payload"]["credited_amount"], 7_700)
+
+    def test_duplicate_callback_keeps_same_success_outbox_event(self):
+        h = CallbackHarness()
+        h.call(h.payload())
+        first = h.topup["success_delivery"]
+        self.assertEqual(h.call(h.payload())[0], {"status": "already_processed"})
+        self.assertEqual(h.topup["success_delivery"], first)
+        self.assertEqual(h.balance, 7_700)
+
     def test_repeated_identical_callback_credits_once(self):
         h = CallbackHarness()
         self.assertEqual(h.call(h.payload())[0], {"status": "ok"})
