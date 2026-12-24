@@ -117,7 +117,8 @@ class WebsiteCardSubmissionOrderingTests(unittest.TestCase):
         topups, _, _ = self._run_route({"status": 99, "trans_id": "tx1"}, callback_during_provider=True)
         self.assertEqual(topups.document["status"], "success")
         self.assertEqual(topups.document["credited_amount"], 7700)
-        self.assertNotIn("trans_id", topups.document)
+        self.assertIsNone(topups.document["trans_id"])
+        self.assertEqual(topups.document["submission_state"], "submitting")
 
 
 if __name__ == "__main__":
