@@ -1514,12 +1514,25 @@ def charge_card():
     topup_id = uuid.uuid4().hex[:12]
     sign = gachthefast_sign(cfg, code, serial)
 
-    # Persist the request before contacting GTF so a fast callback can always
-    # resolve its request_id. If the database claim fails, do not submit a card.
+    encryption_key = os.environ.get("GTF_CARD_ENCRYPTION_KEY", "").strip()
+    if not encryption_key:
+        flash("Nạp thẻ đang tạm khóa vì chưa cấu hình mã hóa dữ liệu thẻ.", "error")
+        return redirect(url_for("wallet"))
+    try:
+        encrypted_credentials = encrypt_gachthefast_card_credentials(
+            encryption_key, code, serial
+        )
+    except (TypeError, ValueError):
+        flash("Cấu hình bảo mật dữ liệu thẻ không hợp lệ. Vui lòng liên hệ quản trị viên.", "error")
+        return redirect(url_for("wallet"))
+
+    # Persist encrypted credentials before contacting GTF so a fast callback
+    # can resolve request_id without retaining card code/serial in plaintext.
     col_card_topups.insert_one({
         "_id": topup_id,
         "user_id": u["_id"], "username": u["username"],
-        "telco": telco, "code": code, "serial": serial,
+        "telco": telco,
+        "card_credentials_encrypted": encrypted_credentials,
         "declared_value": amount, "value": None, "credited_amount": None,
         "request_id": request_id, "trans_id": None,
         "status": "pending", "submission_state": "submitting",
@@ -1823,6 +1836,27 @@ def gachthefast_callback():
         return jsonify({"status": "error"}), 503
 
 
+
+class _GachTheFastCallbackTopups:
+    """Expose decrypted card fields only in memory to the callback verifier."""
+
+    def find_one(self, query):
+        topup = col_card_topups.find_one(query)
+        if not topup:
+            return None
+        encrypted = topup.get("card_credentials_encrypted")
+        if encrypted:
+            key = os.environ.get("GTF_CARD_ENCRYPTION_KEY", "").strip()
+            credentials = decrypt_gachthefast_card_credentials(key, encrypted)
+            topup["code"] = credentials["code"]
+            topup["serial"] = credentials["serial"]
+        # Legacy records with plaintext code/serial remain callback-compatible.
+        return topup
+
+    def update_one(self, query, update):
+        return col_card_topups.update_one(query, update)
+
+
 def _gachthefast_callback_impl():
     """Verify Discord-bot callbacks with GTF check without changing Narri web topups."""
     cfg = get_config()
@@ -1848,7 +1882,7 @@ def _gachthefast_callback_impl():
             callback_data["callback_sign"] = callback_sign
     body, http_status = handle_gachthefast_callback(
         callback_data,
-        topups=col_card_topups, users=col_users, recharges=col_recharges,
+        topups=_GachTheFastCallbackTopups(), users=col_users, recharges=col_recharges,
         partner_key=cfg.get("gachthefast_secret_key", ""),
         discounts=cfg.get("gachthefast_discount", {}) or {},
         now=lambda: datetime.now(timezone.utc),
