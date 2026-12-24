@@ -571,6 +571,58 @@ class DuplicateCallbackTests(unittest.TestCase):
         self.assertEqual(h.topup["status"], "success")
 
 
+
+    def test_late_pending_does_not_mask_terminal_state(self):
+        for terminal in ("success", "failed", "review", "settling"):
+            with self.subTest(terminal=terminal):
+                h = CallbackHarness()
+                h.topups.update_one({"_id": "topup-1"}, {"$set": {"status": terminal}})
+                before = h.topup
+                self.assertEqual(h.call(h.payload(status=99, value=None, amount=None)),
+                                 ({"status": "already_processed"}, 200))
+                self.assertEqual(h.topup, before)
+                self.assertEqual(h.balance, 0)
+                self.assertEqual(h.recharges.docs, [])
+
+    def test_pending_during_processing_does_not_replace_callback_result(self):
+        from gachthefast_logic import normalize_callback_result
+        h = CallbackHarness()
+        original = normalize_callback_result(h.payload())
+        claim_pending_topup(h.topups, "topup-1", "now", original)
+        self.assertEqual(h.call(h.payload(status=99, value=None, amount=None)),
+                         ({"status": "pending"}, 200))
+        self.assertEqual(h.topup["callback_result"], original)
+        self.assertEqual(h.balance, 0)
+        self.assertEqual(h.call(h.payload()), ({"status": "ok"}, 200))
+        self.assertEqual(h.balance, 7700)
+
+    def test_pending_then_failure_then_success_does_not_credit(self):
+        h = CallbackHarness()
+        self.assertEqual(h.call(h.payload(status=99))[0], {"status": "pending"})
+        self.assertEqual(h.call(h.payload(status=3))[0], {"status": "ok"})
+        self.assertEqual(h.call(h.payload())[0], {"status": "already_processed"})
+        self.assertEqual(h.balance, 0)
+        self.assertEqual(h.recharges.docs, [])
+
+    def test_notification_failure_cannot_repeat_wallet_credit(self):
+        h = CallbackHarness()
+        def broken_notification(*args):
+            raise RuntimeError("notification unavailable")
+        h.successes = None
+        # The persisted success outbox is the durable recovery mechanism.
+        from gachthefast_logic import handle_callback
+        with self.assertRaises(RuntimeError):
+            handle_callback(h.payload(), topups=h.topups, users=h.users,
+                recharges=h.recharges, partner_key=PARTNER_KEY, discounts=h.discounts,
+                now=lambda: "now", new_id=h.new_id, on_success=broken_notification)
+        self.assertEqual(h.balance, 7700)
+        self.assertEqual(h.topup["status"], "success")
+        self.assertEqual(h.topup["success_delivery"]["status"], "pending")
+        self.assertEqual(h.call(h.payload())[0], {"status": "already_processed"})
+        self.assertEqual(h.balance, 7700)
+        self.assertEqual(len(h.recharges.docs), 1)
+
+
 class RecoveryPolicyTests(unittest.TestCase):
     def test_processing_error_keeps_topup_recoverable(self):
         h = CallbackHarness()

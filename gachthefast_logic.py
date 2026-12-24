@@ -223,7 +223,10 @@ def handle_callback(data, *, topups, users, recharges, partner_key, discounts, n
     result = normalize_callback_result(data)
     status = result["status"]
     if status == PENDING_STATUS:
-        # Still processing at GTF; never claim or credit.
+        # A delayed pending callback must not report a terminal top-up as pending.
+        current = topups.find_one({"_id": topup["_id"]}) or {}
+        if current.get("status") not in ("pending", "processing"):
+            return {"status": "already_processed"}, 200
         return {"status": "pending"}, 200
 
     topup_id = topup["_id"]
