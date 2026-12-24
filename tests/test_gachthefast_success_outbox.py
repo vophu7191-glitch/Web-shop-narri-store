@@ -29,10 +29,11 @@ def _set_path(document, path, value):
 
 
 class FakeCollection:
-    def __init__(self, documents=None, fail_insert_once=False):
+    def __init__(self, documents=None, fail_insert_once=False, fail_on_id_once=None):
         self.documents = {d["_id"]: copy.deepcopy(d) for d in (documents or [])}
         self.lock = threading.Lock()
         self.fail_insert_once = fail_insert_once
+        self.fail_on_id_once = fail_on_id_once
 
     def _matches_condition(self, actual, condition):
         if isinstance(condition, dict):
@@ -98,6 +99,9 @@ class FakeCollection:
                 self.fail_insert_once = False
                 raise RuntimeError("simulated database interruption")
             key = document["_id"]
+            if key == self.fail_on_id_once:
+                self.fail_on_id_once = None
+                raise RuntimeError("simulated activity insert interruption")
             if key in self.documents:
                 raise DuplicateKeyError(key)
             self.documents[key] = copy.deepcopy(document)
@@ -209,6 +213,22 @@ class GachTheFastSuccessOutboxTests(unittest.TestCase):
             self.topups.find_one({"_id": "topup-1"})["success_delivery"]["status"],
             "sent",
         )
+
+    def test_referral_activity_failure_retries_without_double_commission(self):
+        event_id = "narri-gachthefast-success:topup-1"
+        self.activities.fail_on_id_once = event_id + ":referral-activity"
+        self.assertFalse(self.deliver())
+        referrer = self.users.find_one({"_id": "referrer-1"})
+        self.assertEqual(referrer["balance"], 485)
+        self.assertEqual(referrer["referral_earned"], 385)
+        self.assertEqual(len(referrer["processed_gachthefast_referral_events"]), 1)
+
+        self.assertTrue(self.deliver())
+        referrer = self.users.find_one({"_id": "referrer-1"})
+        self.assertEqual(referrer["balance"], 485)
+        self.assertEqual(referrer["referral_earned"], 385)
+        self.assertEqual(self.activities.count_documents({}), 2)
+        self.assertEqual(self.notifications.count_documents({}), 1)
 
     def test_notification_database_failure_retries_without_double_referral_credit(self):
         self.notifications.fail_insert_once = True
