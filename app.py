@@ -1669,18 +1669,153 @@ def _relay_gachthefast_to_bot(data):
         return False
 
 
-def _on_gachthefast_success(topup, status, credited_amount, target_discount_pct):
-    note = "đúng mệnh giá" if status == "1" else "SAI mệnh giá, cộng theo mệnh giá thực tế"
-    log_activity(topup["user_id"], topup["username"],
-                 f"Nạp thẻ cào {topup['telco']} thành công ({note}, chiết khấu khách {target_discount_pct:g}%) +{credited_amount:,}đ")
-    cfg = get_config()
-    if cfg.get("referral_on_recharge"):
-        _award_referral_commission(topup["user_id"], credited_amount, f"nạp thẻ {topup['telco']}")
-    notify_admins(
-        kind="recharge", title="💳 Nạp thẻ cào thành công",
-        message=f"{topup['username']} nạp thẻ {topup['telco']} +{credited_amount:,}đ" + ("" if status == "1" else " (sai mệnh giá)"),
-        url=url_for("admin_recharges"), meta={"user_id": topup["user_id"], "amount": credited_amount},
+def _insert_gachthefast_success_activity(event_id, user_id, username, content):
+    """Insert one durable activity row; deterministic _id makes retries harmless."""
+    document = {
+        "_id": event_id, "user_id": user_id, "username": username,
+        "content": content, "ip": "", "created_at": datetime.now(timezone.utc),
+    }
+    try:
+        col_activity.insert_one(document)
+    except Exception:
+        if col_activity.find_one({"_id": event_id}):
+            return False
+        raise
+    return True
+
+
+def _award_gachthefast_referral_once(payload):
+    """Atomically increment referral balance and record the same event marker."""
+    if not payload.get("referral_on_recharge"):
+        return 0
+    try:
+        pct = float(payload.get("referral_percent", 0) or 0)
+    except (TypeError, ValueError):
+        pct = 0
+    if not 0 < pct <= 100:
+        return 0
+    referrer_id = payload.get("referrer_id")
+    if not referrer_id:
+        return 0
+    commission = int(round(int(payload.get("credited_amount") or 0) * pct / 100))
+    if commission <= 0:
+        return 0
+
+    event_id = str(payload["event_id"]) + ":referral"
+    updated = col_users.update_one(
+        {"_id": referrer_id, "processed_gachthefast_referral_events": {"$ne": event_id}},
+        {"$inc": {"balance": commission, "referral_earned": commission},
+         "$addToSet": {"processed_gachthefast_referral_events": event_id}},
     )
+    referrer = col_users.find_one({"_id": referrer_id}) or {}
+    processed = referrer.get("processed_gachthefast_referral_events") or []
+    if updated.modified_count != 1 and event_id not in processed:
+        if not referrer:
+            return 0
+        raise RuntimeError("referral_credit_not_confirmed")
+
+    _insert_gachthefast_success_activity(
+        str(payload["event_id"]) + ":referral-activity",
+        referrer_id, str(referrer.get("username") or ""),
+        f"[hoa hồng] +{commission:,}đ từ {payload.get('username', 'khách hàng')} — nạp thẻ {payload.get('telco', '')}",
+    )
+    return commission
+
+
+def _deliver_gachthefast_success_outbox(topup_id):
+    """Claim and retry post-settlement effects without repeating wallet credit."""
+    now = datetime.now(timezone.utc)
+    lease_until = now + timedelta(minutes=2)
+    claimed = col_card_topups.update_one(
+        {
+            "_id": topup_id, "status": "success",
+            "$or": [
+                {"success_delivery.status": "pending"},
+                {"success_delivery.status": "sending",
+                 "success_delivery.lease_until": {"$lte": now}},
+            ],
+        },
+        {"$set": {
+            "success_delivery.status": "sending",
+            "success_delivery.last_attempt_at": now,
+            "success_delivery.lease_until": lease_until,
+        }, "$inc": {"success_delivery.attempts": 1}},
+    )
+    if claimed.modified_count != 1:
+        current = col_card_topups.find_one({"_id": topup_id}) or {}
+        return (current.get("success_delivery") or {}).get("status") == "sent"
+
+    try:
+        topup = col_card_topups.find_one({"_id": topup_id}) or {}
+        delivery = topup.get("success_delivery") or {}
+        payload = delivery.get("payload") or {}
+        event_id = str(delivery.get("event_id") or payload.get("event_id") or "")
+        if not event_id or payload.get("event_id") != event_id:
+            raise RuntimeError("success_outbox_payload_invalid")
+
+        note = "đúng mệnh giá" if str(payload.get("status")) == "1" else "SAI mệnh giá, cộng theo mệnh giá thực tế"
+        _insert_gachthefast_success_activity(
+            event_id + ":activity", payload.get("user_id"),
+            str(payload.get("username") or ""),
+            f"Nạp thẻ cào {payload.get('telco', '')} thành công ({note}, chiết khấu khách {float(payload.get('target_discount_pct') or 0):g}%) +{int(payload.get('credited_amount') or 0):,}đ",
+        )
+        _award_gachthefast_referral_once(payload)
+
+        notification_id = event_id + ":admin"
+        notification = {
+            "_id": notification_id, "kind": "recharge",
+            "title": "💳 Nạp thẻ cào thành công",
+            "message": f"{payload.get('username', '')} nạp thẻ {payload.get('telco', '')} +{int(payload.get('credited_amount') or 0):,}đ" + ("" if str(payload.get("status")) == "1" else " (sai mệnh giá)"),
+            "url": "/admin/recharges",
+            "meta": {"event_id": event_id, "user_id": payload.get("user_id"),
+                     "amount": int(payload.get("credited_amount") or 0)},
+            "created_at": datetime.now(timezone.utc), "read_by": [],
+        }
+        try:
+            db["notifications"].insert_one(notification)
+        except Exception:
+            if not db["notifications"].find_one({"_id": notification_id}):
+                raise
+        else:
+            _hub.publish(notification)
+            # Telegram is best-effort and at-most-once; the durable in-app
+            # notification remains authoritative if a process stops mid-forward.
+            try:
+                _telegram_send(f"<b>{notification['title']}</b>\\n{notification['message']}")
+            except Exception as exc:
+                print(f"[gachthefast][success-outbox] Telegram forwarding failed: {type(exc).__name__}")
+
+        col_card_topups.update_one(
+            {"_id": topup_id, "status": "success",
+             "success_delivery.status": "sending",
+             "success_delivery.event_id": event_id},
+            {"$set": {
+                "success_delivery.status": "sent",
+                "success_delivery.sent_at": datetime.now(timezone.utc),
+                "success_delivery.lease_until": None,
+                "success_delivery.last_error": None,
+            }},
+        )
+        return True
+    except Exception as exc:
+        col_card_topups.update_one(
+            {"_id": topup_id, "status": "success", "success_delivery.status": "sending"},
+            {"$set": {
+                "success_delivery.status": "pending",
+                "success_delivery.lease_until": datetime.now(timezone.utc),
+                "success_delivery.last_error": type(exc).__name__,
+            }},
+        )
+        print(f"[gachthefast][success-outbox] delivery pending for topup {str(topup_id)[:12]}: {type(exc).__name__}")
+        return False
+
+
+def _on_gachthefast_success(topup, status, credited_amount, target_discount_pct):
+    """Kick the durable outbox; the monitor retries if this process stops."""
+    try:
+        _deliver_gachthefast_success_outbox(topup["_id"])
+    except Exception as exc:
+        print(f"[gachthefast][success-outbox] immediate delivery deferred: {type(exc).__name__}")
 
 
 def _on_gachthefast_failed(topup, status, message):
@@ -1813,7 +1948,10 @@ def gachthefast_callback():
             durable_ack = bool(
                 current
                 and (
-                    current.get("status") in {"success", "failed"}
+                    (current.get("status") == "success"
+                     and isinstance(current.get("success_delivery"), dict)
+                     and current["success_delivery"].get("event_id"))
+                    or current.get("status") == "failed"
                     or (
                         current.get("status") == "review"
                         and isinstance(current.get("review_delivery"), dict)
@@ -1892,6 +2030,10 @@ def _gachthefast_callback_impl():
         on_success=_on_gachthefast_success,
         on_failed=_on_gachthefast_failed,
         on_review=_on_gachthefast_review,
+        success_context={
+            "referral_on_recharge": bool(cfg.get("referral_on_recharge")),
+            "referral_percent": cfg.get("referral_percent", 0),
+        },
     )
     return jsonify(body), http_status
 
@@ -4105,6 +4247,23 @@ def _stale_gachthefast_settlement_monitor():
                     },
                 )
 
+            # Retry successful post-settlement effects independently of provider callbacks.
+            success_now = datetime.now(timezone.utc)
+            success_pending = col_card_topups.find({
+                "status": "success",
+                "$or": [
+                    {"success_delivery.status": "pending"},
+                    {"success_delivery.status": "sending",
+                     "success_delivery.lease_until": {"$lte": success_now}},
+                ],
+            }).limit(20)
+            success_checked = 0
+            success_delivered = 0
+            for success_topup in success_pending:
+                success_checked += 1
+                if _deliver_gachthefast_success_outbox(success_topup["_id"]):
+                    success_delivered += 1
+
             # Retry pending events and expired leases after process restarts.
             pending = col_card_topups.find({
                 "$or": [
@@ -4151,6 +4310,7 @@ def _stale_gachthefast_settlement_monitor():
             print(
                 "[gachthefast][review-monitor] heartbeat "
                 f"stale={stale_checked} unqueued={unqueued_checked} "
+                f"success_checked={success_checked} success_delivered={success_delivered} "
                 f"pending_attempted={pending_checked} delivered={delivered}",
                 flush=True,
             )
