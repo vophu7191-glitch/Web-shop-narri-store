@@ -662,6 +662,61 @@ class RecoveryPolicyTests(unittest.TestCase):
         self.assertEqual(h.recharges.docs, [])
         self.assertEqual(len(h.successes), 0)
 
+    def test_referral_lookup_failure_after_fence_does_not_credit_wallet(self):
+        h = CallbackHarness()
+        original = h.users.find_one
+
+        def fail_lookup(*args, **kwargs):
+            raise RuntimeError("synthetic referral lookup failure")
+
+        h.users.find_one = fail_lookup
+        with self.assertRaises(RuntimeError):
+            h.call(h.payload())
+        h.users.find_one = original
+        self.assertEqual(h.topup["status"], "settling")
+        self.assertEqual(h.balance, 0)
+        self.assertEqual(h.recharges.docs, [])
+        self.assertEqual(h.call(h.payload())[0], {"status": "already_processed"})
+        self.assertEqual(h.balance, 0)
+
+    def test_wallet_write_failure_after_fence_never_recredits_on_callback_retry(self):
+        h = CallbackHarness()
+        original = h.users.update_one
+
+        def fail_write(*args, **kwargs):
+            raise RuntimeError("synthetic wallet write failure")
+
+        h.users.update_one = fail_write
+        with self.assertRaises(RuntimeError):
+            h.call(h.payload())
+        h.users.update_one = original
+        self.assertEqual(h.topup["status"], "settling")
+        self.assertEqual(h.balance, 0)
+        self.assertEqual(h.call(h.payload())[0], {"status": "already_processed"})
+        self.assertEqual(h.balance, 0)
+        self.assertEqual(h.recharges.docs, [])
+
+    def test_final_transition_failure_keeps_credit_and_ledger_without_duplicate(self):
+        h = CallbackHarness()
+        original = h.topups.update_one
+
+        def fail_final(query, update, upsert=False):
+            if update.get("$set", {}).get("status") == "success":
+                raise RuntimeError("synthetic final write failure")
+            return original(query, update, upsert)
+
+        h.topups.update_one = fail_final
+        with self.assertRaises(RuntimeError):
+            h.call(h.payload())
+        h.topups.update_one = original
+        self.assertEqual(h.topup["status"], "settling")
+        self.assertEqual(h.balance, 7_700)
+        self.assertEqual(len(h.recharges.docs), 1)
+        self.assertEqual(h.call(h.payload())[0], {"status": "already_processed"})
+        self.assertEqual(h.balance, 7_700)
+        self.assertEqual(len(h.recharges.docs), 1)
+        self.assertEqual(h.successes, [])
+
     def test_legacy_processing_topup_without_stored_result_adopts_first_result(self):
         h = CallbackHarness()
         h.topups.update_one({"_id": "topup-1"}, {"$set": {"status": "processing"}})
