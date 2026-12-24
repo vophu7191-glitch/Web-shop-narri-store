@@ -1106,7 +1106,7 @@ def gachthefast_sign(cfg, code, serial):
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
-_GTF_FEE_CACHE = {"at": 0.0, "partner_id": None, "fees": None}
+_GTF_FEE_CACHE = {"at": 0.0, "domain": None, "partner_id": None, "fees": None}
 _GTF_FEE_CACHE_SECONDS = 300
 
 
@@ -1117,14 +1117,15 @@ def _gachthefast_fetch_fees(cfg):
     partner_id = str(cfg.get("gachthefast_partner_id", "") or "").strip()
     if not partner_id:
         return None
-    now = _time.time()
-    if (_GTF_FEE_CACHE["fees"] is not None and _GTF_FEE_CACHE["partner_id"] == partner_id
-            and now - _GTF_FEE_CACHE["at"] < _GTF_FEE_CACHE_SECONDS):
-        return _GTF_FEE_CACHE["fees"]
     domain = (cfg.get("gachthefast_domain", "") or "gachthefast.com").strip()
     domain = domain.replace("http://", "https://")
     if not domain.startswith("http"):
         domain = "https://" + domain
+    now = _time.time()
+    if (_GTF_FEE_CACHE["fees"] is not None and _GTF_FEE_CACHE["domain"] == domain
+            and _GTF_FEE_CACHE["partner_id"] == partner_id
+            and now - _GTF_FEE_CACHE["at"] < _GTF_FEE_CACHE_SECONDS):
+        return _GTF_FEE_CACHE["fees"]
     url = f"{domain}/chargingws/v2/getfee?" + urllib.parse.urlencode({"partner_id": partner_id})
     http_status = None
     try:
@@ -1154,7 +1155,7 @@ def _gachthefast_fetch_fees(cfg):
             shape = type(data).__name__
         print(f"[gachthefast] getfee rejected: http={http_status or 'unknown'} shape={shape}")
         return None
-    _GTF_FEE_CACHE.update(at=now, partner_id=partner_id, fees=fees)
+    _GTF_FEE_CACHE.update(at=now, domain=domain, partner_id=partner_id, fees=fees)
     return fees
 
 
