@@ -21,14 +21,14 @@
     <div class="row mb-3" aria-label="Chọn phương thức nạp tiền">
         {% if cfg.gachthefast_enabled %}
         <div class="col-6">
-            <a class="btn btn-outline-primary btn-block" href="#wallet-card">💳 Nạp tiền thẻ cào</a>
+            <a class="btn btn-outline-primary btn-block" href="#wallet-card" style="white-space:normal;">💳 Nạp tiền thẻ cào</a>
         </div>
         {% endif %}
         <div class="col-6">
-            <a class="btn btn-outline-primary btn-block" href="#wallet-bank">🏦 Nạp tiền Bank</a>
+            <a class="btn btn-outline-primary btn-block" href="#wallet-bank" style="white-space:normal;">🏦 Nạp tiền Bank</a>
         </div>
     </div>
-    <div id="wallet-bank" class="text-center wallet-qr-box" style="scroll-margin-top:90px;"
+    <div id="wallet-bank" class="text-center wallet-qr-box"
          {% if cfg.wallet_bg_url %}
          style="background:linear-gradient(rgba(255,255,255,.85), rgba(255,255,255,.85)), url('{{ cfg.wallet_bg_url }}') center/cover no-repeat; padding:24px; border-radius:12px;"
          {% else %}
