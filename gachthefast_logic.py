@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 from decimal import Decimal, InvalidOperation
 
 SUCCESS_STATUSES = ("1", "2")
@@ -472,10 +473,15 @@ def parse_getfee_response(data, telco_to_key):
     """
     if not isinstance(data, dict):
         return {}
-    key_by_telco = {str(t).lower(): k for t, k in telco_to_key.items()}
+    key_by_telco = {str(t).lower(): k for t, k in (telco_to_key or {}).items()}
     fees = {}
     for telco, rows in data.items():
-        key = key_by_telco.get(str(telco).lower())
+        raw_telco = str(telco).strip()
+        # Preserve unknown provider identifiers as safe, review-only keys. Never
+        # infer that a newly discovered telco is approved for charging.
+        key = key_by_telco.get(raw_telco.lower())
+        if not key and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", raw_telco):
+            key = raw_telco.lower()
         if not key or not isinstance(rows, list):
             continue
         by_value = {}
@@ -503,6 +509,8 @@ def parse_getfee_response(data, telco_to_key):
             "face_value": worst_value,
             "gachthefast_amount": round(worst_value * (100 - worst_fee) / 100),
             "source": "api",
+            "telco": raw_telco,
+            "discovered": key not in {str(v).lower() for v in (telco_to_key or {}).values()},
         }
     return fees
 

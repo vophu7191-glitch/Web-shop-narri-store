@@ -1244,11 +1244,12 @@ def bot_gachthefast_fees():
     if not isinstance(fees, dict):
         return _bot_gtf_json_error("fee_table_unavailable", 503)
     result = {}
-    for key, info in GACHTHEFAST_CARD_CATALOG.items():
-        if not info.get("confirmed"):
+    discovered = []
+    for key, row in fees.items():
+        if not isinstance(row, dict):
             continue
-        row = fees.get(key)
-        by_value = row.get("by_value") if isinstance(row, dict) else None
+        info = GACHTHEFAST_CARD_CATALOG.get(key, {})
+        by_value = row.get("by_value")
         if not isinstance(by_value, dict) or not by_value:
             continue
         safe_values = {}
@@ -1260,12 +1261,28 @@ def bot_gachthefast_fees():
                 continue
             if amount > 0 and 0 <= pct <= 100:
                 safe_values[str(amount)] = pct
-        if safe_values:
-            result[key] = {"label": info["label"], "telco": info["telco_param"],
-                           "by_value": safe_values}
+        if not safe_values:
+            continue
+        is_known = bool(info)
+        is_confirmed = bool(info.get("confirmed", False))
+        provider_telco = str(row.get("telco") or info.get("telco_param") or key)
+        result[key] = {
+            "label": str(info.get("label") or provider_telco)[:80],
+            "telco": provider_telco,
+            "by_value": safe_values,
+            "confirmed": is_confirmed,
+            "discovered": not is_known,
+        }
+        if not is_known:
+            discovered.append(key)
     if not result:
         return _bot_gtf_json_error("fee_table_empty", 503)
-    return jsonify({"ok": True, "fees": result})
+    return jsonify({
+        "ok": True,
+        "fees": result,
+        "discovered": sorted(discovered),
+        "fetched_at": int(datetime.now(timezone.utc).timestamp()),
+    })
 
 
 def _gachthefast_check_transaction(cfg, topup):
