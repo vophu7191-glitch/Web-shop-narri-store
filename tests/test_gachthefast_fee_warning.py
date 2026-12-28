@@ -82,6 +82,22 @@ class GetfeeParsingTests(unittest.TestCase):
         self.assertIsNone(v["penalty_pct"])
         self.assertIn("vinaphone", discount_warnings({"vinaphone": 21}, {"vinaphone": v}))
 
+    def test_unknown_telco_is_discovered_but_not_assumed_approved(self):
+        fees = parse_getfee_response(
+            {"NEW_PROVIDER": [{"value": 50000, "fees": 16.5, "penalty": 10}]},
+            GETFEE_KEYS,
+        )
+        self.assertEqual(list(fees), ["new_provider"])
+        self.assertTrue(fees["new_provider"]["discovered"])
+        self.assertEqual(fees["new_provider"]["by_value"], {50000: 16.5})
+
+    def test_unsafe_unknown_telco_identifier_is_ignored(self):
+        fees = parse_getfee_response(
+            {"NEW PROVIDER": [{"value": 50000, "fees": 16.5}]},
+            GETFEE_KEYS,
+        )
+        self.assertEqual(fees, {})
+
     def test_case_insensitive_telco_and_invalid_rows_ignored(self):
         data = {
             "GARENACHAM": [{"value": 20000, "fees": 25}],
@@ -90,7 +106,10 @@ class GetfeeParsingTests(unittest.TestCase):
             "UNKNOWN": [{"value": 10000, "fees": 10}],
         }
         fees = parse_getfee_response(data, GETFEE_KEYS)
-        self.assertEqual(list(fees), ["garenacham"])
+        self.assertEqual(list(fees), ["garenacham", "unknown"])
+        self.assertTrue(fees["unknown"]["discovered"])
+        self.assertEqual(fees["unknown"]["telco"], "UNKNOWN")
+        self.assertEqual(fees["unknown"]["by_value"], {10000: 10.0})
         self.assertEqual(parse_getfee_response(["not", "a", "dict"], GETFEE_KEYS), {})
         self.assertEqual(parse_getfee_response({"status": 100, "message": "err"}, GETFEE_KEYS), {})
 
