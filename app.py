@@ -1226,7 +1226,13 @@ def _bot_gtf_authorized():
     import hmac
     expected = os.environ.get("NARRI_BOT_RELAY_TOKEN", "").strip()
     supplied = request.headers.get("X-Narri-Relay-Token", "").strip()
-    return bool(expected and supplied and hmac.compare_digest(expected, supplied))
+    matched = bool(expected and supplied and hmac.compare_digest(expected, supplied))
+    if not matched:
+        reason = ("server_token_missing" if not expected else
+                  "request_token_missing" if not supplied else "token_mismatch")
+        app.logger.warning("[gachthefast][relay-auth] rejected reason=%s endpoint=%s",
+                           reason, request.endpoint)
+    return matched
 
 
 def _bot_gtf_json_error(message, status=400):
